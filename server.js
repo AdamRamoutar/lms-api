@@ -436,7 +436,8 @@ app.get('/levels/:id/subjects', async (req, res) => {
     }
 });
 
-// A subject's outline: its details, then each module with its topics.
+// A subject's outline: its details, then each section with its topics. Students only see topics that have a live lesson,
+// and sections that have at least one such topic, so a new, empty section stays invisible until something in it is ready.
 app.get('/subjects/:id/outline', async (req, res) => {
     const subjectId = parsePositiveInt(req.params.id);
 
@@ -463,11 +464,12 @@ app.get('/subjects/:id/outline', async (req, res) => {
                 'SELECT id, title, position FROM modules WHERE subject_id = $1 ORDER BY position',
                 [subjectId]
             ),
+            // A plain JOIN to the live lessons means a topic with none doesn't appear at all.
             pool.query(
                 `SELECT t.id, t.module_id, t.title, t.position, COUNT(st.id)::int AS lesson_count
                  FROM topics AS t
                  JOIN modules AS m ON m.id = t.module_id
-                 LEFT JOIN subtopics AS st ON st.topic_id = t.id AND st.is_published
+                 JOIN subtopics AS st ON st.topic_id = t.id AND st.is_published
                  WHERE m.subject_id = $1
                  GROUP BY t.id
                  ORDER BY t.position`,
@@ -475,10 +477,13 @@ app.get('/subjects/:id/outline', async (req, res) => {
             )
         ]);
 
-        const modules = modulesResult.rows.map((moduleRow) => ({
-            ...moduleRow,
-            topics: topicsResult.rows.filter((topicRow) => topicRow.module_id === moduleRow.id)
-        }));
+        const modules = modulesResult.rows
+            .map((moduleRow) => ({
+                ...moduleRow,
+                topics: topicsResult.rows.filter((topicRow) => topicRow.module_id === moduleRow.id)
+            }))
+            // A section with no visible topics is hidden too.
+            .filter((moduleRow) => moduleRow.topics.length > 0);
 
         res.json({ ...subjectResult.rows[0], modules });
     }
