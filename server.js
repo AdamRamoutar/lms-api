@@ -1265,6 +1265,24 @@ app.delete('/admin/lessons/:id', async (req, res) => {
     }
 });
 
+// Every subject with its level, for the admin's subject picker.
+app.get('/admin/subjects', async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT s.id, s.name, s.unit, l.id AS level_id, l.name AS level_name
+             FROM subjects AS s
+             JOIN levels AS l ON l.id = s.level_id
+             ORDER BY l.id, s.id`
+        );
+
+        res.json(result.rows);
+    }
+    catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
 // The whole structure of a subject for the content tree: sections, topics and lessons, drafts included.
 app.get('/admin/subjects/:id/tree', async (req, res) => {
     const subjectId = parsePositiveInt(req.params.id);
@@ -1298,7 +1316,7 @@ app.get('/admin/subjects/:id/tree', async (req, res) => {
                 [subjectId]
             ),
             pool.query(
-                `SELECT st.id, st.topic_id, st.title, st.position, st.is_free, st.is_published,
+                `SELECT st.id, st.topic_id, st.title, st.position, st.is_free, st.is_published, st.updated_at,
                         (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
                         (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count
                  FROM subtopics AS st
