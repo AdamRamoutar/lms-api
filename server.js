@@ -1345,6 +1345,103 @@ app.get('/admin/subjects/:id/tree', async (req, res) => {
     }
 });
 
+// What needs an admin's attention: lessons that are empty or ready to publish, and sections and topics students can't see.
+// Live lessons never appear, because the publishing rules keep them complete. ?subject=ID limits the list to one subject.
+// Each list is in the same order as the content tree: by level, subject, then position.
+app.get('/admin/attention', async (req, res) => {
+    const hasSubject = req.query.subject !== undefined;
+    const subjectId = hasSubject ? parsePositiveInt(req.query.subject) : null;
+
+    if (hasSubject && subjectId === null) {
+        return res.status(400).json({ error: 'Invalid subject id.' });
+    }
+
+    try {
+        // A subject that doesn't exist is a mistake in the address, not "nothing needs attention".
+        if (hasSubject) {
+            const subjectResult = await pool.query('SELECT 1 FROM subjects WHERE id = $1', [subjectId]);
+
+            if (subjectResult.rowCount === 0) {
+                return res.status(404).json({ error: 'Subject not found.' });
+            }
+        }
+
+        // A null subject means "every subject", so the same three queries serve both cases.
+        // The three don't depend on each other, so they run together.
+        const [draftsResult, topicsResult, sectionsResult] = await Promise.all([
+            // Every draft, with what the publishing rules look at. "Has notes" means real text, as in the publish route.
+            pool.query(
+                `SELECT st.id AS lesson_id, st.title AS lesson_title, st.updated_at,
+                        (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
+                        (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
+                        t.id AS topic_id, t.title AS topic_title,
+                        m.id AS module_id, m.title AS module_title,
+                        s.id AS subject_id, s.name AS subject_name, l.name AS level_name
+                 FROM subtopics AS st
+                 JOIN topics AS t ON t.id = st.topic_id
+                 JOIN modules AS m ON m.id = t.module_id
+                 JOIN subjects AS s ON s.id = m.subject_id
+                 JOIN levels AS l ON l.id = s.level_id
+                 WHERE NOT st.is_published AND ($1::int IS NULL OR s.id = $1)
+                 ORDER BY l.id, s.id, m.position, t.position, st.position`,
+                [subjectId]
+            ),
+            // Topics with no live lesson. A LEFT JOIN keeps topics that have no lessons at all.
+            pool.query(
+                `SELECT t.id AS topic_id, t.title AS topic_title,
+                        m.id AS module_id, m.title AS module_title,
+                        s.id AS subject_id, s.name AS subject_name, l.name AS level_name,
+                        COUNT(st.id)::int AS lesson_count
+                 FROM topics AS t
+                 JOIN modules AS m ON m.id = t.module_id
+                 JOIN subjects AS s ON s.id = m.subject_id
+                 JOIN levels AS l ON l.id = s.level_id
+                 LEFT JOIN subtopics AS st ON st.topic_id = t.id
+                 WHERE ($1::int IS NULL OR s.id = $1)
+                 GROUP BY t.id, m.id, s.id, l.id
+                 HAVING COUNT(st.id) FILTER (WHERE st.is_published) = 0
+                 ORDER BY l.id, s.id, m.position, t.position`,
+                [subjectId]
+            ),
+            // Sections with no live lesson anywhere inside. DISTINCT counts each topic once, however many lessons it has.
+            pool.query(
+                `SELECT m.id AS module_id, m.title AS module_title,
+                        s.id AS subject_id, s.name AS subject_name, l.name AS level_name,
+                        COUNT(DISTINCT t.id)::int AS topic_count
+                 FROM modules AS m
+                 JOIN subjects AS s ON s.id = m.subject_id
+                 JOIN levels AS l ON l.id = s.level_id
+                 LEFT JOIN topics AS t ON t.module_id = m.id
+                 LEFT JOIN subtopics AS st ON st.topic_id = t.id
+                 WHERE ($1::int IS NULL OR s.id = $1)
+                 GROUP BY m.id, s.id, l.id
+                 HAVING COUNT(st.id) FILTER (WHERE st.is_published) = 0
+                 ORDER BY l.id, s.id, m.position`,
+                [subjectId]
+            )
+        ]);
+
+        // A draft with neither notes nor a video can't be published yet: findPublishProblems' "MISSING_CONTENT" rule.
+        // Every other draft is ready, because a lesson always has a title: the create and edit routes require one.
+        const drafts = draftsResult.rows;
+        const topics = topicsResult.rows;
+        const sections = sectionsResult.rows;
+
+        res.json({
+            empty_lessons: drafts.filter((row) => !row.has_notes && row.video_count === 0),
+            ready_drafts: drafts.filter((row) => row.has_notes || row.video_count > 0),
+            hidden_topics: topics.filter((row) => row.lesson_count > 0),
+            empty_topics: topics.filter((row) => row.lesson_count === 0),
+            hidden_sections: sections.filter((row) => row.topic_count > 0),
+            empty_sections: sections.filter((row) => row.topic_count === 0)
+        });
+    }
+    catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
 // Adds a section at the end of a subject. Students don't see it until it has something live in it (see the visibility step).
 app.post('/admin/subjects/:id/modules', async (req, res) => {
     const subjectId = parsePositiveInt(req.params.id);
