@@ -1345,7 +1345,8 @@ app.get('/admin/subjects/:id/tree', async (req, res) => {
     }
 });
 
-// What needs an admin's attention: lessons that are empty or ready to publish, and sections and topics students can't see.
+// What needs an admin's attention:
+// lessons that are empty or ready to publish, sections and topics students can't see, and subjects with nothing in them yet.
 // Live lessons never appear, because the publishing rules keep them complete. ?subject=ID limits the list to one subject.
 // Each list is in the same order as the content tree: by level, subject, then position.
 app.get('/admin/attention', async (req, res) => {
@@ -1366,9 +1367,9 @@ app.get('/admin/attention', async (req, res) => {
             }
         }
 
-        // A null subject means "every subject", so the same three queries serve both cases.
-        // The three don't depend on each other, so they run together.
-        const [draftsResult, topicsResult, sectionsResult] = await Promise.all([
+        // A null subject means "every subject", so the same four queries serve both cases.
+        // The four don't depend on each other, so they run together.
+        const [draftsResult, topicsResult, sectionsResult, subjectsResult] = await Promise.all([
             // Every draft, with what the publishing rules look at. "Has notes" means real text, as in the publish route.
             pool.query(
                 `SELECT st.id AS lesson_id, st.title AS lesson_title, st.updated_at,
@@ -1376,7 +1377,7 @@ app.get('/admin/attention', async (req, res) => {
                         (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
                         t.id AS topic_id, t.title AS topic_title,
                         m.id AS module_id, m.title AS module_title,
-                        s.id AS subject_id, s.name AS subject_name, l.name AS level_name
+                        s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name
                  FROM subtopics AS st
                  JOIN topics AS t ON t.id = st.topic_id
                  JOIN modules AS m ON m.id = t.module_id
@@ -1390,7 +1391,7 @@ app.get('/admin/attention', async (req, res) => {
             pool.query(
                 `SELECT t.id AS topic_id, t.title AS topic_title,
                         m.id AS module_id, m.title AS module_title,
-                        s.id AS subject_id, s.name AS subject_name, l.name AS level_name,
+                        s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name,
                         COUNT(st.id)::int AS lesson_count
                  FROM topics AS t
                  JOIN modules AS m ON m.id = t.module_id
@@ -1406,7 +1407,7 @@ app.get('/admin/attention', async (req, res) => {
             // Sections with no live lesson anywhere inside. DISTINCT counts each topic once, however many lessons it has.
             pool.query(
                 `SELECT m.id AS module_id, m.title AS module_title,
-                        s.id AS subject_id, s.name AS subject_name, l.name AS level_name,
+                        s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name,
                         COUNT(DISTINCT t.id)::int AS topic_count
                  FROM modules AS m
                  JOIN subjects AS s ON s.id = m.subject_id
@@ -1418,6 +1419,16 @@ app.get('/admin/attention', async (req, res) => {
                  HAVING COUNT(st.id) FILTER (WHERE st.is_published) = 0
                  ORDER BY l.id, s.id, m.position`,
                 [subjectId]
+            ),
+            // Subjects with no sections at all. NOT EXISTS asks "is there no section for this subject?" without counting them.
+            pool.query(
+                `SELECT s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name
+                 FROM subjects AS s
+                 JOIN levels AS l ON l.id = s.level_id
+                 WHERE NOT EXISTS (SELECT 1 FROM modules AS m WHERE m.subject_id = s.id)
+                   AND ($1::int IS NULL OR s.id = $1)
+                 ORDER BY l.id, s.id`,
+                [subjectId]
             )
         ]);
 
@@ -1428,6 +1439,7 @@ app.get('/admin/attention', async (req, res) => {
         const sections = sectionsResult.rows;
 
         res.json({
+            empty_subjects: subjectsResult.rows,
             empty_lessons: drafts.filter((row) => !row.has_notes && row.video_count === 0),
             ready_drafts: drafts.filter((row) => row.has_notes || row.video_count > 0),
             hidden_topics: topics.filter((row) => row.lesson_count > 0),
