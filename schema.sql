@@ -58,14 +58,18 @@ CREATE TABLE subtopics (
 );
 
 -- One row per video in a lesson. The title is optional, and position is the order within the lesson.
+-- A video is a Bunny Stream video ID. video_link is the old way, kept only until every video has moved to Bunny,
+-- and every row must have one or the other.
 CREATE TABLE lesson_videos (
     id SERIAL PRIMARY KEY,
     subtopic_id INTEGER NOT NULL REFERENCES subtopics(id) ON DELETE CASCADE,
     title VARCHAR(255),
-    video_link TEXT NOT NULL,
+    video_link TEXT,
+    bunny_video_id UUID,
     position INTEGER NOT NULL,
     CONSTRAINT lesson_video_link_is_web_address CHECK (video_link ~* '^https?://'),
-    CONSTRAINT unique_video_position_per_lesson UNIQUE (subtopic_id, position)
+    CONSTRAINT unique_video_position_per_lesson UNIQUE (subtopic_id, position),
+    CONSTRAINT lesson_videos_has_source CHECK (bunny_video_id IS NOT NULL OR video_link IS NOT NULL)
 );
 
 -- One row means a student has marked a lesson complete. Removing the row marks it incomplete again.
