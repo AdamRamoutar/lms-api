@@ -14,6 +14,20 @@ const TOKEN_LIFETIME = '1h';
 const TITLE_MAX_LENGTH = 255;
 const VIDEO_LINK_MAX_LENGTH = 2048;
 
+// Bunny Stream: the library every lesson video belongs to, and the only player addresses accepted.
+// The library ID comes from the environment, so it is written in one place. It isn't secret: it's in every embed address.
+const BUNNY_LIBRARY_ID = process.env.BUNNY_LIBRARY_ID;
+const BUNNY_PLAYER_HOSTS = ['player.mediadelivery.net', 'iframe.mediadelivery.net'];
+
+// A Bunny video ID is a UUID: 8-4-4-4-12 hexadecimal characters, like 1539c3a3-aaa1-4bda-82fe-0b7955da0309.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// The columns every video answer uses, written once so the routes can't drift apart.
+const VIDEO_COLUMNS = 'id, title, video_link, bunny_video_id, position';
+
+const BUNNY_VIDEO_ERROR = 'A video must be a Bunny Stream video from this library: paste its embed address or its video ID.';
+const VIDEO_LINK_ERROR = 'A video link must be a web address starting with http:// or https://.';
+
 // ---------- Setup ----------
 
 const app = express();
@@ -37,6 +51,11 @@ const pool = new Pool(
             connectionTimeoutMillis: 2000
         }
 );
+
+// Without the library ID, Bunny videos can't be added or played, so the problem is said once, at startup.
+if (!BUNNY_LIBRARY_ID) {
+    console.warn('BUNNY_LIBRARY_ID is not set: Bunny videos cannot be added or played.');
+}
 
 // ---------- Helpers ----------
 
@@ -202,8 +221,9 @@ function handleAdminError(res, err) {
         return res.status(err.status).json(err.body);
     }
 
-    // 23514 is a check violation: the database refused a link that isn't a web address.
-    if (err.code === '23514') {
+    // 23514 is a check violation. Only the link check means "not a web address": the table now has another check,
+    // and any other violation is a real bug, so it falls through to the 500 below and is logged.
+    if (err.code === '23514' && err.constraint === 'lesson_video_link_is_web_address') {
         return res.status(400).json({ error: 'A video link must be a web address starting with http:// or https://.' });
     }
 
@@ -286,14 +306,85 @@ function cleanVideoTitle(value) {
     return { ok: true, value: title === '' ? null : title };
 }
 
-// A lesson's videos in order, for the answers that send the whole list back.
+// A Bunny video from an admin form: either a bare video ID, or an embed or play address copied from Bunny.
+// An address must be https, on Bunny's player, and for THIS library. That is the allow-list: nothing else is accepted.
+// Returns the video ID in lower case, or null if it isn't valid.
+function cleanBunnyVideoId(value) {
+    if (typeof value !== 'string') {
+        return null;
+    }
+
+    const text = value.trim();
+
+    if (UUID_PATTERN.test(text)) {
+        return text.toLowerCase();
+    }
+
+    let url;
+
+    try {
+        url = new URL(text);
+    }
+    catch {
+        return null;
+    }
+
+    if (url.protocol !== 'https:' || !BUNNY_PLAYER_HOSTS.includes(url.hostname)) {
+        return null;
+    }
+
+    // The path is /embed/LIBRARY/VIDEO or /play/LIBRARY/VIDEO. filter(Boolean) drops the empty piece before the first slash.
+    const [kind, libraryId, videoId] = url.pathname.split('/').filter(Boolean);
+
+    if ((kind !== 'embed' && kind !== 'play') || libraryId !== BUNNY_LIBRARY_ID || !UUID_PATTERN.test(videoId ?? '')) {
+        return null;
+    }
+
+    return videoId.toLowerCase();
+}
+
+// The address of Bunny's player for one video. Built only here, so the library ID is used in one place.
+function buildBunnyEmbedUrl(videoId) {
+    return `https://player.mediadelivery.net/embed/${BUNNY_LIBRARY_ID}/${videoId}`;
+}
+
+// A video as the pages receive it: the stored columns, plus the player address for a Bunny video.
+function formatVideo(row) {
+    return { ...row, embed_url: row.bunny_video_id ? buildBunnyEmbedUrl(row.bunny_video_id) : null };
+}
+
+// Which source a request gives a video: a Bunny video, or (until step 5g-5) an old link. Never both.
+// Returns { bunnyVideoId, videoLink } with exactly one of them set, { none: true } if neither was sent,
+// or { error } with the message to send back.
+function readVideoSource(body) {
+    const hasBunny = 'bunny_video' in body;
+    const hasLink = 'video_link' in body;
+
+    if (hasBunny && hasLink) {
+        return { error: 'Send a Bunny video or a link, not both.' };
+    }
+
+    if (hasBunny) {
+        const bunnyVideoId = cleanBunnyVideoId(body.bunny_video);
+        return bunnyVideoId ? { bunnyVideoId, videoLink: null } : { error: BUNNY_VIDEO_ERROR };
+    }
+
+    if (hasLink) {
+        const videoLink = cleanVideoLink(body.video_link);
+        return videoLink ? { bunnyVideoId: null, videoLink } : { error: VIDEO_LINK_ERROR };
+    }
+
+    return { none: true };
+}
+
+// A lesson's videos in order, ready to send: each Bunny video comes with its player address.
 async function loadVideos(client, lessonId) {
     const result = await client.query(
-        'SELECT id, title, video_link, position FROM lesson_videos WHERE subtopic_id = $1 ORDER BY position',
+        `SELECT ${VIDEO_COLUMNS} FROM lesson_videos WHERE subtopic_id = $1 ORDER BY position`,
         [lessonId]
     );
 
-    return result.rows;
+    return result.rows.map(formatVideo);
 }
 
 // The lessons in a topic, drafts included, with what an admin needs to see at a glance.
@@ -582,12 +673,9 @@ app.get('/subtopics/:id', optionalAuth, async (req, res) => {
         }
 
         // Only after the access check, so a locked lesson's videos are never even read for a visitor.
-        const videosResult = await pool.query(
-            'SELECT id, title, video_link, position FROM lesson_videos WHERE subtopic_id = $1 ORDER BY position',
-            [lessonId]
-        );
+        const videos = await loadVideos(pool, lessonId);
 
-        res.json({ ...lesson, videos: videosResult.rows });
+        res.json({ ...lesson, videos });
     }
     catch (err) {
         console.error(err);
@@ -745,13 +833,8 @@ app.get('/admin/lessons/:id', async (req, res) => {
             return res.status(404).json({ error: 'Lesson not found.' });
         }
 
-        const videosResult = await pool.query(
-            'SELECT id, title, video_link, position FROM lesson_videos WHERE subtopic_id = $1 ORDER BY position',
-            [lessonId]
-        );
-
         const lesson = lessonResult.rows[0];
-        const videos = videosResult.rows;
+        const videos = await loadVideos(pool, lessonId);
 
         res.json({
             ...lesson,
@@ -979,7 +1062,8 @@ app.post('/admin/lessons/:id/unpublish', async (req, res) => {
 
 });
 
-// Adds a video at the end of a lesson's list.
+// Adds a video at the end of a lesson's list. bunny_video is the embed (or play) address copied from Bunny, or just the video ID.
+// Until the old links are removed (step 5g-5), video_link is still accepted on its own, so the current editor keeps working.
 app.post('/admin/lessons/:id/videos', async (req, res) => {
     const lessonId = parsePositiveInt(req.params.id);
 
@@ -988,10 +1072,14 @@ app.post('/admin/lessons/:id/videos', async (req, res) => {
     }
 
     const body = readBody(req);
-    const link = cleanVideoLink(body.video_link);
+    const source = readVideoSource(body);
 
-    if (link === null) {
-        return res.status(400).json({ error: 'A video link must be a web address starting with http:// or https://.' });
+    if (source.error) {
+        return res.status(400).json({ error: source.error });
+    }
+
+    if (source.none) {
+        return res.status(400).json({ error: BUNNY_VIDEO_ERROR });
     }
 
     const title = cleanVideoTitle(body.title ?? null);
@@ -1005,15 +1093,15 @@ app.post('/admin/lessons/:id/videos', async (req, res) => {
             await lockLesson(client, lessonId);
 
             const result = await client.query(
-                `INSERT INTO lesson_videos (subtopic_id, title, video_link, position)
-                 VALUES ($1, $2, $3, (SELECT COALESCE(MAX(position), 0) + 1 FROM lesson_videos WHERE subtopic_id = $1))
-                 RETURNING id, title, video_link, position`,
-                [lessonId, title.value, link]
+                `INSERT INTO lesson_videos (subtopic_id, title, video_link, bunny_video_id, position)
+                 VALUES ($1, $2, $3, $4, (SELECT COALESCE(MAX(position), 0) + 1 FROM lesson_videos WHERE subtopic_id = $1))
+                 RETURNING ${VIDEO_COLUMNS}`,
+                [lessonId, title.value, source.videoLink, source.bunnyVideoId]
             );
 
             await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
 
-            return result.rows[0];
+            return formatVideo(result.rows[0]);
         });
 
         res.status(201).json(video);
@@ -1023,7 +1111,8 @@ app.post('/admin/lessons/:id/videos', async (req, res) => {
     }
 });
 
-// Changes a video's title or link. Only the fields sent are changed.
+// Changes a video's title, or its source. Only what is sent is changed.
+// A new source replaces the old one completely: sending a Bunny video clears the old link, which is how a video moves to Bunny.
 app.patch('/admin/videos/:id', async (req, res) => {
     const videoId = parsePositiveInt(req.params.id);
 
@@ -1033,14 +1122,17 @@ app.patch('/admin/videos/:id', async (req, res) => {
 
     const body = readBody(req);
     const hasTitle = 'title' in body;
-    const hasLink = 'video_link' in body;
+    const source = readVideoSource(body);
 
-    if (!hasTitle && !hasLink) {
-        return res.status(400).json({ error: 'Send at least one of: title, video_link.' });
+    if (source.error) {
+        return res.status(400).json({ error: source.error });
     }
 
-    let newTitle;
-    let newLink;
+    if (!hasTitle && source.none) {
+        return res.status(400).json({ error: 'Send at least one of: title, bunny_video.' });
+    }
+
+    let newTitle = null;
 
     if (hasTitle) {
         const cleaned = cleanVideoTitle(body.title);
@@ -1052,13 +1144,7 @@ app.patch('/admin/videos/:id', async (req, res) => {
         newTitle = cleaned.value;
     }
 
-    if (hasLink) {
-        newLink = cleanVideoLink(body.video_link);
-
-        if (newLink === null) {
-            return res.status(400).json({ error: 'A video link must be a web address starting with http:// or https://.' });
-        }
-    }
+    const hasSource = !source.none;
 
     try {
         const video = await withTransaction(async (client) => {
@@ -1071,18 +1157,21 @@ app.patch('/admin/videos/:id', async (req, res) => {
             const lessonId = found.rows[0].subtopic_id;
             await lockLesson(client, lessonId);
 
+            // With a new source, both columns are set: one gets the value and the other becomes null.
+            // ::uuid tells Postgres the type of a value that may be null, which it can't work out from null alone.
             const result = await client.query(
                 `UPDATE lesson_videos
                  SET title = CASE WHEN $2 THEN $3 ELSE title END,
-                     video_link = CASE WHEN $4 THEN $5 ELSE video_link END
+                     video_link = CASE WHEN $4 THEN $5 ELSE video_link END,
+                     bunny_video_id = CASE WHEN $4 THEN $6::uuid ELSE bunny_video_id END
                  WHERE id = $1
-                 RETURNING id, title, video_link, position`,
-                [videoId, hasTitle, newTitle ?? null, hasLink, newLink ?? null]
+                 RETURNING ${VIDEO_COLUMNS}`,
+                [videoId, hasTitle, newTitle, hasSource, source.videoLink ?? null, source.bunnyVideoId ?? null]
             );
 
             await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
 
-            return result.rows[0];
+            return formatVideo(result.rows[0]);
         });
 
         res.json(video);
