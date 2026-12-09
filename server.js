@@ -23,10 +23,9 @@ const BUNNY_PLAYER_HOSTS = ['player.mediadelivery.net', 'iframe.mediadelivery.ne
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The columns every video answer uses, written once so the routes can't drift apart.
-const VIDEO_COLUMNS = 'id, title, video_link, bunny_video_id, position';
+const VIDEO_COLUMNS = 'id, title, bunny_video_id, position';
 
 const BUNNY_VIDEO_ERROR = 'A video must be a Bunny Stream video from this library: paste its embed address or its video ID.';
-const VIDEO_LINK_ERROR = 'A video link must be a web address starting with http:// or https://.';
 
 // ---------- Setup ----------
 
@@ -265,27 +264,6 @@ async function lockLesson(client, lessonId) {
     return result.rows[0];
 }
 
-// A video link from an admin form: a web address, not too long. Returns the cleaned link, or null if it isn't valid.
-function cleanVideoLink(value) {
-    if (typeof value !== 'string') {
-        return null;
-    }
-
-    const link = value.trim();
-
-    if (link === '' || link.length > VIDEO_LINK_MAX_LENGTH || !/^https?:\/\//i.test(link)) {
-        return null;
-    }
-
-    try {
-        const { protocol } = new URL(link);
-        return protocol === 'https:' || protocol === 'http:' ? link : null;
-    }
-    catch {
-        return null;
-    }
-}
-
 // A video's title is optional. A blank title is stored as null, and the page then shows "Video 1", "Video 2".
 // Returns { ok: true, value } or { ok: false } when the value isn't text or null, or is too long.
 function cleanVideoTitle(value) {
@@ -353,28 +331,20 @@ function formatVideo(row) {
     return { ...row, embed_url: row.bunny_video_id ? buildBunnyEmbedUrl(row.bunny_video_id) : null };
 }
 
-// Which source a request gives a video: a Bunny video, or (until step 5g-5) an old link. Never both.
-// Returns { bunnyVideoId, videoLink } with exactly one of them set, { none: true } if neither was sent,
-// or { error } with the message to send back.
+// Reads which Bunny video a request names. An old video_link is refused rather than ignored, so a page from before
+// the switch can't believe its change was saved. { none: true } means the request didn't touch the video (a rename).
 function readVideoSource(body) {
-    const hasBunny = 'bunny_video' in body;
-    const hasLink = 'video_link' in body;
-
-    if (hasBunny && hasLink) {
-        return { error: 'Send a Bunny video or a link, not both.' };
+    if (body.video_link !== undefined) {
+        return { error: BUNNY_VIDEO_ERROR };
     }
-
-    if (hasBunny) {
-        const bunnyVideoId = cleanBunnyVideoId(body.bunny_video);
-        return bunnyVideoId ? { bunnyVideoId, videoLink: null } : { error: BUNNY_VIDEO_ERROR };
+    if (body.bunny_video === undefined) {
+        return { none: true };
     }
-
-    if (hasLink) {
-        const videoLink = cleanVideoLink(body.video_link);
-        return videoLink ? { bunnyVideoId: null, videoLink } : { error: VIDEO_LINK_ERROR };
+    const bunnyVideoId = cleanBunnyVideoId(body.bunny_video);
+    if (!bunnyVideoId) {
+        return { error: BUNNY_VIDEO_ERROR };
     }
-
-    return { none: true };
+    return { bunnyVideoId };
 }
 
 // A lesson's videos in order, ready to send: each Bunny video comes with its player address.
@@ -1093,10 +1063,10 @@ app.post('/admin/lessons/:id/videos', async (req, res) => {
             await lockLesson(client, lessonId);
 
             const result = await client.query(
-                `INSERT INTO lesson_videos (subtopic_id, title, video_link, bunny_video_id, position)
-                 VALUES ($1, $2, $3, $4, (SELECT COALESCE(MAX(position), 0) + 1 FROM lesson_videos WHERE subtopic_id = $1))
+                `INSERT INTO lesson_videos (subtopic_id, title, bunny_video_id, position)
+                 VALUES ($1, $2, $3, (SELECT COALESCE(MAX(position), 0) + 1 FROM lesson_videos WHERE subtopic_id = $1))
                  RETURNING ${VIDEO_COLUMNS}`,
-                [lessonId, title.value, source.videoLink, source.bunnyVideoId]
+                [lessonId, title.value, source.bunnyVideoId]
             );
 
             await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
@@ -1162,11 +1132,10 @@ app.patch('/admin/videos/:id', async (req, res) => {
             const result = await client.query(
                 `UPDATE lesson_videos
                  SET title = CASE WHEN $2 THEN $3 ELSE title END,
-                     video_link = CASE WHEN $4 THEN $5 ELSE video_link END,
-                     bunny_video_id = CASE WHEN $4 THEN $6::uuid ELSE bunny_video_id END
+                     bunny_video_id = CASE WHEN $4 THEN $5::uuid ELSE bunny_video_id END
                  WHERE id = $1
                  RETURNING ${VIDEO_COLUMNS}`,
-                [videoId, hasTitle, newTitle, hasSource, source.videoLink ?? null, source.bunnyVideoId ?? null]
+                [videoId, hasTitle, newTitle, hasSource, source.bunnyVideoId ?? null]
             );
 
             await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
