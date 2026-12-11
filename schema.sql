@@ -65,7 +65,9 @@ CREATE TABLE lesson_videos (
     subtopic_id INTEGER NOT NULL REFERENCES subtopics(id) ON DELETE CASCADE,
     title VARCHAR(255),
     bunny_video_id UUID NOT NULL,
+    duration_seconds integer
     position INTEGER NOT NULL,
+    CONSTRAINT lesson_video_duration_is_positive CHECK (duration_seconds > 0),
     CONSTRAINT unique_video_position_per_lesson UNIQUE (subtopic_id, position)
 );
 
@@ -77,3 +79,24 @@ CREATE TABLE lesson_progress (
     PRIMARY KEY (user_id, subtopic_id)
 );
 
+-- Which seconds of a video a student has played, merged by the database so rewatching never counts twice
+-- and skipping leaves a gap. last_report_at lets the server refuse more than 2x real time between reports.
+CREATE TABLE video_progress (
+    user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    video_id integer NOT NULL REFERENCES lesson_videos(id) ON DELETE CASCADE,
+    watched int4multirange NOT NULL DEFAULT '{}',
+    last_report_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz,
+    PRIMARY KEY (user_id, video_id)
+);
+
+-- When a student opened a lesson's notes (the server's clock, so the page can't fake reading time)
+-- and when they finished reading them.
+CREATE TABLE notes_progress (
+    user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    subtopic_id integer NOT NULL REFERENCES subtopics(id) ON DELETE CASCADE,
+    opened_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz,
+    PRIMARY KEY (user_id, subtopic_id),
+    CONSTRAINT notes_completed_after_opened CHECK (completed_at IS NULL OR completed_at >= opened_at)
+);
