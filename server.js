@@ -17,13 +17,18 @@ const VIDEO_LINK_MAX_LENGTH = 2048;
 // Bunny Stream: the library every lesson video belongs to, and the only player addresses accepted.
 // The library ID comes from the environment, so it is written in one place. It isn't secret: it's in every embed address.
 const BUNNY_LIBRARY_ID = process.env.BUNNY_LIBRARY_ID;
+
+// Secret. Lets the API ask Bunny about videos in our library (their length). Lives only in .env and on Render.
+const BUNNY_API_KEY = process.env.BUNNY_API_KEY;
+const BUNNY_API_TIMEOUT_MS = 8000;
+
 const BUNNY_PLAYER_HOSTS = ['player.mediadelivery.net', 'iframe.mediadelivery.net'];
 
 // A Bunny video ID is a UUID: 8-4-4-4-12 hexadecimal characters, like 1539c3a3-aaa1-4bda-82fe-0b7955da0309.
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The columns every video answer uses, written once so the routes can't drift apart.
-const VIDEO_COLUMNS = 'id, title, bunny_video_id, position';
+const VIDEO_COLUMNS = 'id, title, bunny_video_id, duration_seconds, position';
 
 const BUNNY_VIDEO_ERROR = 'A video must be a Bunny Stream video from this library: paste its embed address or its video ID.';
 
@@ -54,6 +59,10 @@ const pool = new Pool(
 // Without the library ID, Bunny videos can't be added or played, so the problem is said once, at startup.
 if (!BUNNY_LIBRARY_ID) {
     console.warn('BUNNY_LIBRARY_ID is not set: Bunny videos cannot be added or played.');
+}
+
+if (!BUNNY_API_KEY) {
+    console.warn('BUNNY_API_KEY is not set: adding or changing a video will fail until it is.');
 }
 
 // ---------- Helpers ----------
@@ -324,6 +333,56 @@ function cleanBunnyVideoId(value) {
 // The address of Bunny's player for one video. Built only here, so the library ID is used in one place.
 function buildBunnyEmbedUrl(videoId) {
     return `https://player.mediadelivery.net/embed/${BUNNY_LIBRARY_ID}/${videoId}`;
+}
+
+// Asks Bunny how long a video is, in whole seconds. The length comes from Bunny and never from a student's page,
+// so "90% watched" means 90% of the real video. It refuses rather than guesses when Bunny can't say yet.
+// Called before a transaction starts, so the database is never held waiting on the network.
+async function fetchBunnyVideoLength(videoId) {
+    if (!BUNNY_API_KEY || !BUNNY_LIBRARY_ID) {
+        throw new Error('BUNNY_API_KEY and BUNNY_LIBRARY_ID must be set to look up video lengths.');
+    }
+
+    let response;
+
+    try {
+        response = await fetch(`https://video.bunnycdn.com/library/${BUNNY_LIBRARY_ID}/videos/${videoId}`, {
+            headers: { AccessKey: BUNNY_API_KEY, Accept: 'application/json' },
+            signal: AbortSignal.timeout(BUNNY_API_TIMEOUT_MS)
+        });
+    }
+    catch (err) {
+        // No answer at all (network down, or slower than the timeout). Worth retrying, so it's a 503.
+        throw new Refusal(503, {
+            error: 'Bunny could not be reached to check this video. Try again in a moment.',
+            code: 'BUNNY_UNAVAILABLE'
+        });
+    }
+
+    if (response.status === 404) {
+        throw new Refusal(400, {
+            error: 'Bunny has no video with that ID in this library.',
+            code: 'BUNNY_VIDEO_NOT_FOUND'
+        });
+    }
+
+    if (!response.ok) {
+        // A 401 here means our API key is wrong: a setup problem, not the admin's mistake, so it's logged as a 500.
+        throw new Error(`Bunny answered ${response.status} when asked about video ${videoId}.`);
+    }
+
+    const details = await response.json();
+    const seconds = Math.round(Number(details.length));
+
+    // Bunny reports a length of 0 until it has finished processing an upload.
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+        throw new Refusal(409, {
+            error: 'Bunny is still processing this video. Wait until it shows as finished in Bunny, then save again.',
+            code: 'BUNNY_VIDEO_NOT_READY'
+        });
+    }
+
+    return seconds;
 }
 
 // A video as the pages receive it: the stored columns, plus the player address for a Bunny video.
@@ -1059,14 +1118,16 @@ app.post('/admin/lessons/:id/videos', async (req, res) => {
     }
 
     try {
+        // Asked before the transaction, so the lesson isn't locked while we wait on Bunny.
+        const durationSeconds = await fetchBunnyVideoLength(source.bunnyVideoId);
         const video = await withTransaction(async (client) => {
             await lockLesson(client, lessonId);
 
             const result = await client.query(
-                `INSERT INTO lesson_videos (subtopic_id, title, bunny_video_id, position)
-                 VALUES ($1, $2, $3, (SELECT COALESCE(MAX(position), 0) + 1 FROM lesson_videos WHERE subtopic_id = $1))
+                `INSERT INTO lesson_videos (subtopic_id, title, bunny_video_id, duration_seconds, position)
+                 VALUES ($1, $2, $3, $4, (SELECT COALESCE(MAX(position), 0) + 1 FROM lesson_videos WHERE subtopic_id = $1))
                  RETURNING ${VIDEO_COLUMNS}`,
-                [lessonId, title.value, source.bunnyVideoId]
+                [lessonId, title.value, source.bunnyVideoId, durationSeconds]
             );
 
             await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
@@ -1116,9 +1177,12 @@ app.patch('/admin/videos/:id', async (req, res) => {
 
     const hasSource = !source.none;
 
-    try {
+       try {
+        // Only a new video needs its length checked. A rename never calls Bunny.
+        const durationSeconds = hasSource ? await fetchBunnyVideoLength(source.bunnyVideoId) : null;
+
         const video = await withTransaction(async (client) => {
-            const found = await client.query('SELECT subtopic_id FROM lesson_videos WHERE id = $1', [videoId]);
+            const found = await client.query('SELECT subtopic_id, bunny_video_id FROM lesson_videos WHERE id = $1', [videoId]);
 
             if (found.rowCount === 0) {
                 throw new Refusal(404, { error: 'Video not found.' });
@@ -1127,16 +1191,21 @@ app.patch('/admin/videos/:id', async (req, res) => {
             const lessonId = found.rows[0].subtopic_id;
             await lockLesson(client, lessonId);
 
-            // With a new source, both columns are set: one gets the value and the other becomes null.
-            // ::uuid tells Postgres the type of a value that may be null, which it can't work out from null alone.
             const result = await client.query(
                 `UPDATE lesson_videos
                  SET title = CASE WHEN $2 THEN $3 ELSE title END,
-                     bunny_video_id = CASE WHEN $4 THEN $5::uuid ELSE bunny_video_id END
+                     bunny_video_id = CASE WHEN $4 THEN $5::uuid ELSE bunny_video_id END,
+                     duration_seconds = CASE WHEN $4 THEN $6 ELSE duration_seconds END
                  WHERE id = $1
                  RETURNING ${VIDEO_COLUMNS}`,
-                [videoId, hasTitle, newTitle, hasSource, source.bunnyVideoId ?? null]
+                [videoId, hasTitle, newTitle ?? null, hasSource, source.bunnyVideoId ?? null, durationSeconds]
             );
+
+            // Seconds watched of the old video say nothing about the new one, so they go.
+            // Lesson completions live in lesson_progress and are untouched: edits never erase progress.
+            if (hasSource && found.rows[0].bunny_video_id !== source.bunnyVideoId) {
+                await client.query('DELETE FROM video_progress WHERE video_id = $1', [videoId]);
+            }
 
             await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
 
@@ -1144,6 +1213,46 @@ app.patch('/admin/videos/:id', async (req, res) => {
         });
 
         res.json(video);
+    }
+    catch (err) {
+        handleAdminError(res, err);
+    }
+});
+
+// Fills in the length of every video that doesn't have one yet, by asking Bunny. Safe to run again: videos that
+// already have a length are skipped. Run once after 5h-1, and again if Bunny was still processing a video.
+app.post('/admin/videos/fill-lengths', async (req, res) => {
+    try {
+        const missing = await pool.query(
+            'SELECT id, bunny_video_id FROM lesson_videos WHERE duration_seconds IS NULL ORDER BY id'
+        );
+
+        const filled = [];
+        const failed = [];
+
+        // One at a time, so a big library never floods Bunny with requests.
+        for (const video of missing.rows) {
+            try {
+                const seconds = await fetchBunnyVideoLength(video.bunny_video_id);
+
+                await pool.query(
+                    'UPDATE lesson_videos SET duration_seconds = $2 WHERE id = $1 AND duration_seconds IS NULL',
+                    [video.id, seconds]
+                );
+
+                filled.push({ id: video.id, duration_seconds: seconds });
+            }
+            catch (err) {
+                // A video Bunny can't describe is reported and skipped. Anything else (like a wrong key) stops the run.
+                if (!(err instanceof Refusal)) {
+                    throw err;
+                }
+
+                failed.push({ id: video.id, error: err.body.error });
+            }
+        }
+
+        res.json({ filled, failed });
     }
     catch (err) {
         handleAdminError(res, err);
@@ -1265,8 +1374,8 @@ app.get('/admin/lessons/:id/impact', async (req, res) => {
     try {
         const result = await pool.query(
             `SELECT st.title, st.is_published,
-                    (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
-                    (SELECT COUNT(*)::int FROM lesson_progress AS lp WHERE lp.subtopic_id = st.id) AS students_completed
+                (SELECT COUNT(*):: int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
+            (SELECT COUNT(*)::int FROM lesson_progress AS lp WHERE lp.subtopic_id = st.id) AS students_completed
              FROM subtopics AS st
              WHERE st.id = $1`,
             [lessonId]
@@ -1305,8 +1414,8 @@ app.delete('/admin/lessons/:id', async (req, res) => {
 
             // Counted before the delete, so the answer can say what was removed.
             const counts = await client.query(
-                `SELECT (SELECT COUNT(*)::int FROM lesson_videos WHERE subtopic_id = $1) AS videos,
-                        (SELECT COUNT(*)::int FROM lesson_progress WHERE subtopic_id = $1) AS students_completed`,
+                `SELECT(SELECT COUNT(*):: int FROM lesson_videos WHERE subtopic_id = $1) AS videos,
+            (SELECT COUNT(*)::int FROM lesson_progress WHERE subtopic_id = $1) AS students_completed`,
                 [lessonId]
             );
 
@@ -1374,8 +1483,8 @@ app.get('/admin/subjects/:id/tree', async (req, res) => {
             ),
             pool.query(
                 `SELECT st.id, st.topic_id, st.title, st.position, st.is_free, st.is_published, st.updated_at,
-                        (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
-                        (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count
+    (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
+        (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count
                  FROM subtopics AS st
                  JOIN topics AS t ON t.id = st.topic_id
                  JOIN modules AS m ON m.id = t.module_id
@@ -1431,50 +1540,50 @@ app.get('/admin/attention', async (req, res) => {
             // Every draft, with what the publishing rules look at. "Has notes" means real text, as in the publish route.
             pool.query(
                 `SELECT st.id AS lesson_id, st.title AS lesson_title, st.updated_at,
-                        (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
-                        (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
-                        t.id AS topic_id, t.title AS topic_title,
-                        m.id AS module_id, m.title AS module_title,
-                        s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name
+    (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
+        (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
+            t.id AS topic_id, t.title AS topic_title,
+                m.id AS module_id, m.title AS module_title,
+                    s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name
                  FROM subtopics AS st
                  JOIN topics AS t ON t.id = st.topic_id
                  JOIN modules AS m ON m.id = t.module_id
                  JOIN subjects AS s ON s.id = m.subject_id
                  JOIN levels AS l ON l.id = s.level_id
-                 WHERE NOT st.is_published AND ($1::int IS NULL OR s.id = $1)
+                 WHERE NOT st.is_published AND($1:: int IS NULL OR s.id = $1)
                  ORDER BY l.id, s.id, m.position, t.position, st.position`,
                 [subjectId]
             ),
             // Topics with no live lesson. A LEFT JOIN keeps topics that have no lessons at all.
             pool.query(
                 `SELECT t.id AS topic_id, t.title AS topic_title,
-                        m.id AS module_id, m.title AS module_title,
-                        s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name,
-                        COUNT(st.id)::int AS lesson_count
+    m.id AS module_id, m.title AS module_title,
+        s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name,
+            COUNT(st.id)::int AS lesson_count
                  FROM topics AS t
                  JOIN modules AS m ON m.id = t.module_id
                  JOIN subjects AS s ON s.id = m.subject_id
                  JOIN levels AS l ON l.id = s.level_id
                  LEFT JOIN subtopics AS st ON st.topic_id = t.id
-                 WHERE ($1::int IS NULL OR s.id = $1)
+WHERE($1:: int IS NULL OR s.id = $1)
                  GROUP BY t.id, m.id, s.id, l.id
-                 HAVING COUNT(st.id) FILTER (WHERE st.is_published) = 0
+                 HAVING COUNT(st.id) FILTER(WHERE st.is_published) = 0
                  ORDER BY l.id, s.id, m.position, t.position`,
                 [subjectId]
             ),
             // Sections with no live lesson anywhere inside. DISTINCT counts each topic once, however many lessons it has.
             pool.query(
                 `SELECT m.id AS module_id, m.title AS module_title,
-                        s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name,
-                        COUNT(DISTINCT t.id)::int AS topic_count
+    s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name,
+        COUNT(DISTINCT t.id)::int AS topic_count
                  FROM modules AS m
                  JOIN subjects AS s ON s.id = m.subject_id
                  JOIN levels AS l ON l.id = s.level_id
                  LEFT JOIN topics AS t ON t.module_id = m.id
                  LEFT JOIN subtopics AS st ON st.topic_id = t.id
-                 WHERE ($1::int IS NULL OR s.id = $1)
+WHERE($1:: int IS NULL OR s.id = $1)
                  GROUP BY m.id, s.id, l.id
-                 HAVING COUNT(st.id) FILTER (WHERE st.is_published) = 0
+                 HAVING COUNT(st.id) FILTER(WHERE st.is_published) = 0
                  ORDER BY l.id, s.id, m.position`,
                 [subjectId]
             ),
@@ -1483,8 +1592,8 @@ app.get('/admin/attention', async (req, res) => {
                 `SELECT s.id AS subject_id, s.name AS subject_name, l.id AS level_id, l.name AS level_name
                  FROM subjects AS s
                  JOIN levels AS l ON l.id = s.level_id
-                 WHERE NOT EXISTS (SELECT 1 FROM modules AS m WHERE m.subject_id = s.id)
-                   AND ($1::int IS NULL OR s.id = $1)
+                 WHERE NOT EXISTS(SELECT 1 FROM modules AS m WHERE m.subject_id = s.id)
+AND($1:: int IS NULL OR s.id = $1)
                  ORDER BY l.id, s.id`,
                 [subjectId]
             )
@@ -1528,8 +1637,8 @@ app.post('/admin/subjects/:id/modules', async (req, res) => {
 
     try {
         const result = await pool.query(
-            `INSERT INTO modules (title, position, subject_id)
-             VALUES ($1, (SELECT COALESCE(MAX(position), 0) + 1 FROM modules WHERE subject_id = $2), $2)
+            `INSERT INTO modules(title, position, subject_id)
+VALUES($1, (SELECT COALESCE(MAX(position), 0) + 1 FROM modules WHERE subject_id = $2), $2)
              RETURNING id, title, position`,
             [title, subjectId]
         );
@@ -1627,15 +1736,15 @@ app.get('/admin/modules/:id/impact', async (req, res) => {
     try {
         const result = await pool.query(
             `SELECT m.title,
-                    (SELECT COUNT(*)::int FROM topics WHERE module_id = m.id) AS topic_count,
-                    COUNT(st.id)::int AS lesson_count,
-                    (COUNT(st.id) FILTER (WHERE st.is_published))::int AS live_lesson_count,
-                    (SELECT COUNT(*)::int
+    (SELECT COUNT(*)::int FROM topics WHERE module_id = m.id) AS topic_count,
+        COUNT(st.id)::int AS lesson_count,
+            (COUNT(st.id) FILTER(WHERE st.is_published))::int AS live_lesson_count,
+                (SELECT COUNT(*):: int
                      FROM lesson_videos AS lv
                      JOIN subtopics AS s3 ON s3.id = lv.subtopic_id
                      JOIN topics AS t3 ON t3.id = s3.topic_id
                      WHERE t3.module_id = m.id) AS video_count,
-                    (SELECT COUNT(DISTINCT lp.user_id)::int
+    (SELECT COUNT(DISTINCT lp.user_id):: int
                      FROM lesson_progress AS lp
                      JOIN subtopics AS s2 ON s2.id = lp.subtopic_id
                      JOIN topics AS t2 ON t2.id = s2.topic_id
@@ -1699,13 +1808,13 @@ app.delete('/admin/modules/:id', async (req, res) => {
 
             // Counted before the delete, so the answer can say what was removed.
             const counts = await client.query(
-                `SELECT (SELECT COUNT(*)::int FROM topics WHERE module_id = $1) AS topics,
-                        (SELECT COUNT(*)::int
+                `SELECT(SELECT COUNT(*):: int FROM topics WHERE module_id = $1) AS topics,
+    (SELECT COUNT(*):: int
                          FROM lesson_videos AS lv
                          JOIN subtopics AS st ON st.id = lv.subtopic_id
                          JOIN topics AS t ON t.id = st.topic_id
                          WHERE t.module_id = $1) AS videos,
-                        (SELECT COUNT(DISTINCT lp.user_id)::int
+    (SELECT COUNT(DISTINCT lp.user_id):: int
                          FROM lesson_progress AS lp
                          JOIN subtopics AS st ON st.id = lp.subtopic_id
                          JOIN topics AS t ON t.id = st.topic_id
@@ -1741,8 +1850,8 @@ app.post('/admin/modules/:id/topics', async (req, res) => {
 
     try {
         const result = await pool.query(
-            `INSERT INTO topics (title, position, module_id)
-             VALUES ($1, (SELECT COALESCE(MAX(position), 0) + 1 FROM topics WHERE module_id = $2), $2)
+            `INSERT INTO topics(title, position, module_id)
+VALUES($1, (SELECT COALESCE(MAX(position), 0) + 1 FROM topics WHERE module_id = $2), $2)
              RETURNING id, title, position`,
             [title, moduleId]
         );
@@ -1840,13 +1949,13 @@ app.get('/admin/topics/:id/impact', async (req, res) => {
     try {
         const result = await pool.query(
             `SELECT t.title,
-                    (SELECT COUNT(*)::int FROM subtopics WHERE topic_id = t.id) AS lesson_count,
-                    (SELECT COUNT(*)::int FROM subtopics WHERE topic_id = t.id AND is_published) AS live_lesson_count,
-                    (SELECT COUNT(*)::int
+    (SELECT COUNT(*)::int FROM subtopics WHERE topic_id = t.id) AS lesson_count,
+        (SELECT COUNT(*)::int FROM subtopics WHERE topic_id = t.id AND is_published) AS live_lesson_count,
+            (SELECT COUNT(*):: int
                      FROM lesson_videos AS lv
                      JOIN subtopics AS st ON st.id = lv.subtopic_id
                      WHERE st.topic_id = t.id) AS video_count,
-                    (SELECT COUNT(DISTINCT lp.user_id)::int
+    (SELECT COUNT(DISTINCT lp.user_id):: int
                      FROM lesson_progress AS lp
                      JOIN subtopics AS st ON st.id = lp.subtopic_id
                      WHERE st.topic_id = t.id) AS students_affected
@@ -1902,11 +2011,11 @@ app.delete('/admin/topics/:id', async (req, res) => {
 
             // Counted before the delete, so the answer can say what was removed.
             const counts = await client.query(
-                `SELECT (SELECT COUNT(*)::int
+                `SELECT(SELECT COUNT(*):: int
                          FROM lesson_videos AS lv
                          JOIN subtopics AS st ON st.id = lv.subtopic_id
                          WHERE st.topic_id = $1) AS videos,
-                        (SELECT COUNT(DISTINCT lp.user_id)::int
+    (SELECT COUNT(DISTINCT lp.user_id):: int
                          FROM lesson_progress AS lp
                          JOIN subtopics AS st ON st.id = lp.subtopic_id
                          WHERE st.topic_id = $1) AS students_affected`,
@@ -2057,6 +2166,6 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(PORT, () => {
-    console.log(`The server is running on port ${PORT}`);
+    console.log(`The server is running on port ${PORT} `);
 });
 
