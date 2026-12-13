@@ -808,6 +808,424 @@ app.get('/subjects/:id/progress', authenticateToken, async (req, res) => {
     }
 });
 
+// ---------- Verified progress (logged-in students only) ----------
+
+// What "finished" means. The page reports what happened; these rules, on the server, decide what counts.
+const WATCHED_SHARE_NEEDED = 0.9;        // a video counts once 90% of its seconds have been played
+const PLAYBACK_MAX_RATE = 2;             // the fastest speed allowed: 2x
+const REPORT_SLACK_SECONDS = 5;          // room for timers that fire a little late
+const FIRST_REPORT_MAX_SECONDS = 40;     // the first report has no earlier one to measure from
+const REPORT_MAX_SECONDS = 120;          // no single report can claim more than this, however long the gap
+const REPORT_MAX_RANGES = 20;
+const READING_WORDS_PER_MINUTE = 250;
+const NOTES_TIME_SHARE = 1 / 3;          // a third of normal reading time
+const NOTES_MIN_SECONDS = 10;
+const NOTES_MAX_SECONDS = 300;           // even very long notes never ask for more than 5 minutes
+
+// How many seconds of a video must be played for it to count.
+function secondsNeededToWatch(durationSeconds) {
+    return Math.ceil(durationSeconds * WATCHED_SHARE_NEEDED);
+}
+
+// How long the notes must stay open before "read to the end" is believed: a third of normal reading time,
+// between 10 seconds and 5 minutes. Short notes that fit on one screen still need the 10 seconds.
+function secondsNeededToRead(noteContent) {
+    const words = noteContent.trim().split(/\s+/).length;
+    const readingSeconds = (words / READING_WORDS_PER_MINUTE) * 60;
+    const needed = Math.round(readingSeconds * NOTES_TIME_SHARE);
+
+    return Math.min(NOTES_MAX_SECONDS, Math.max(NOTES_MIN_SECONDS, needed));
+}
+
+function hasNotes(noteContent) {
+    return typeof noteContent === 'string' && noteContent.trim() !== '';
+}
+
+// Reads the pieces of a video the page says were played, in seconds of video time, like { from: 0, to: 15.2 }.
+// Returns { ranges } in whole seconds (cut at the video's end, empty pieces dropped), or { error }.
+// Rounding to the nearest second keeps back-to-back reports joined: 14.6 ends one piece and starts the next as 15.
+function readWatchedRanges(body, durationSeconds) {
+    const pieces = body.ranges;
+
+    if (!Array.isArray(pieces) || pieces.length === 0 || pieces.length > REPORT_MAX_RANGES) {
+        return { error: `Send ranges: a list of 1 to ${REPORT_MAX_RANGES} pieces like { "from": 0, "to": 15 }.` };
+    }
+
+    const ranges = [];
+
+    for (const piece of pieces) {
+        const from = Number(piece?.from);
+        const to = Number(piece?.to);
+
+        if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to <= from) {
+            return { error: 'Each piece needs a from and a to in seconds, with to after from.' };
+        }
+
+        const start = Math.round(from);
+        const end = Math.min(Math.round(to), durationSeconds);
+
+        if (end > start) {
+            ranges.push({ start, end });
+        }
+    }
+
+    return { ranges };
+}
+
+// Marks the lesson complete for this student once every part it has is done: every video, and the notes if it has
+// notes. Safe to call again and again. Returns when the lesson was completed, or null if it isn't yet.
+// A lesson completed before stays complete even if a video is added later: edits never erase progress.
+async function completeLessonIfDone(client, userId, lessonId) {
+    await client.query(
+        `INSERT INTO lesson_progress (user_id, subtopic_id)
+         SELECT $1, st.id
+         FROM subtopics AS st
+         WHERE st.id = $2
+           AND st.is_published
+           AND (COALESCE(btrim(st.note_content), '') = ''
+                OR EXISTS (SELECT 1 FROM notes_progress AS np
+                           WHERE np.user_id = $1 AND np.subtopic_id = st.id AND np.completed_at IS NOT NULL))
+           AND NOT EXISTS (SELECT 1 FROM lesson_videos AS lv
+                           WHERE lv.subtopic_id = st.id
+                             AND NOT EXISTS (SELECT 1 FROM video_progress AS vp
+                                             WHERE vp.user_id = $1 AND vp.video_id = lv.id
+                                               AND vp.completed_at IS NOT NULL))
+         ON CONFLICT (user_id, subtopic_id) DO NOTHING`,
+        [userId, lessonId]
+    );
+
+    const result = await client.query(
+        'SELECT completed_at FROM lesson_progress WHERE user_id = $1 AND subtopic_id = $2',
+        [userId, lessonId]
+    );
+
+    return result.rows[0]?.completed_at ?? null;
+}
+
+// Sends the right answer for a failed progress request. The token still verifies for up to an hour after an account
+// is deleted, and its inserts then fail on the user_id foreign key, so to the page that is an invalid login.
+// A lesson or video deleted mid-request fails on its own key, which is simply "not found".
+function handleProgressError(res, err) {
+    if (err.code === '23503' && typeof err.constraint === 'string') {
+        if (err.constraint.endsWith('_user_id_fkey')) {
+            return rejectToken(res, 'INVALID_TOKEN');
+        }
+
+        if (err.constraint.endsWith('_subtopic_id_fkey') || err.constraint.endsWith('_video_id_fkey')) {
+            return res.status(404).json({ error: 'Lesson not found.' });
+        }
+    }
+
+    handleAdminError(res, err);
+}
+
+// Records seconds of a video the student played. The page sends a report every 15 seconds or so while playing, plus
+// one on pause, at the end, and when the page is closed. The server checks each report against its own clock: no
+// more than 2x the time that really passed since the last accepted report. The video counts at 90% of its seconds.
+app.post('/videos/:id/watch', authenticateToken, async (req, res) => {
+    const videoId = parsePositiveInt(req.params.id);
+
+    if (videoId === null) {
+        return res.status(400).json({ error: 'Invalid video id.' });
+    }
+
+    const body = readBody(req);
+    const userId = req.user.userId;
+
+    try {
+        const outcome = await withTransaction(async (client) => {
+            // Only videos in live lessons count: a draft is invisible to students, so it can't be watched either.
+            const found = await client.query(
+                `SELECT lv.subtopic_id, lv.duration_seconds
+                 FROM lesson_videos AS lv
+                 JOIN subtopics AS st ON st.id = lv.subtopic_id
+                 WHERE lv.id = $1 AND st.is_published`,
+                [videoId]
+            );
+
+            if (found.rowCount === 0) {
+                throw new Refusal(404, { error: 'Video not found.' });
+            }
+
+            const lessonId = found.rows[0].subtopic_id;
+            const durationSeconds = found.rows[0].duration_seconds;
+
+            // Without its length, 90% can't be checked, so nothing is recorded until an admin's save fills it in.
+            if (durationSeconds === null) {
+                throw new Refusal(409, { error: 'This video cannot be tracked yet.', code: 'VIDEO_LENGTH_UNKNOWN' });
+            }
+
+            const read = readWatchedRanges(body, durationSeconds);
+
+            if (read.error) {
+                throw new Refusal(400, { error: read.error });
+            }
+
+            // FOR UPDATE locks the student's row, so two reports arriving together are checked one after the other.
+            const previous = await client.query(
+                `SELECT EXTRACT(EPOCH FROM (NOW() - last_report_at)) AS seconds_since
+                 FROM video_progress
+                 WHERE user_id = $1 AND video_id = $2
+                 FOR UPDATE`,
+                [userId, videoId]
+            );
+
+            const claimedSeconds = read.ranges.reduce((total, range) => total + (range.end - range.start), 0);
+            const allowedSeconds = previous.rowCount === 0
+                ? FIRST_REPORT_MAX_SECONDS
+                : Math.min(REPORT_MAX_SECONDS, Number(previous.rows[0].seconds_since) * PLAYBACK_MAX_RATE + REPORT_SLACK_SECONDS);
+
+            if (claimedSeconds > allowedSeconds) {
+                throw new Refusal(409, {
+                    error: 'That is more video than could have been played in the time that passed.',
+                    code: 'REPORT_TOO_FAST'
+                });
+            }
+
+            // range_agg joins the pieces into one set, and + merges that into what was already watched, so seconds
+            // played twice count once and a skipped part stays a gap. (A report that was all past the end adds nothing.)
+            if (read.ranges.length > 0) {
+                await client.query(
+                    `INSERT INTO video_progress (user_id, video_id, watched, last_report_at)
+                     SELECT $1, $2, range_agg(int4range(piece.start_second, piece.end_second)), NOW()
+                     FROM unnest($3::int[], $4::int[]) AS piece(start_second, end_second)
+                     ON CONFLICT (user_id, video_id) DO UPDATE
+                     SET watched = video_progress.watched + EXCLUDED.watched,
+                         last_report_at = EXCLUDED.last_report_at`,
+                    [userId, videoId, read.ranges.map((range) => range.start), read.ranges.map((range) => range.end)]
+                );
+            }
+
+            const state = await client.query(
+                `SELECT completed_at,
+                        (SELECT COALESCE(SUM(upper(piece) - lower(piece)), 0) FROM unnest(watched) AS piece)::int AS watched_seconds
+                 FROM video_progress
+                 WHERE user_id = $1 AND video_id = $2`,
+                [userId, videoId]
+            );
+
+            const watchedSeconds = state.rows[0]?.watched_seconds ?? 0;
+            let completedAt = state.rows[0]?.completed_at ?? null;
+            const secondsNeeded = secondsNeededToWatch(durationSeconds);
+
+            if (completedAt === null && watchedSeconds >= secondsNeeded) {
+                const marked = await client.query(
+                    `UPDATE video_progress SET completed_at = NOW()
+                     WHERE user_id = $1 AND video_id = $2
+                     RETURNING completed_at`,
+                    [userId, videoId]
+                );
+
+                completedAt = marked.rows[0].completed_at;
+            }
+
+            return {
+                video_id: videoId,
+                duration_seconds: durationSeconds,
+                seconds_needed: secondsNeeded,
+                watched_seconds: watchedSeconds,
+                completed_at: completedAt,
+                lesson_completed_at: await completeLessonIfDone(client, userId, lessonId)
+            };
+        });
+
+        res.json(outcome);
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// Starts the reading clock when a student opens a lesson's notes. The time comes from the server, so a page can't
+// claim it was open longer than it was. Each visit restarts the clock until the notes are finished, so the reading
+// time has to happen in one sitting. Once finished, opening them again changes nothing.
+app.post('/subtopics/:id/notes/open', authenticateToken, async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    const userId = req.user.userId;
+
+    try {
+        const lesson = await pool.query('SELECT note_content FROM subtopics WHERE id = $1 AND is_published', [lessonId]);
+
+        if (lesson.rowCount === 0) {
+            return res.status(404).json({ error: 'Lesson not found.' });
+        }
+
+        const noteContent = lesson.rows[0].note_content;
+
+        if (!hasNotes(noteContent)) {
+            return res.status(409).json({ error: 'This lesson has no notes.', code: 'LESSON_HAS_NO_NOTES' });
+        }
+
+        await pool.query(
+            `INSERT INTO notes_progress (user_id, subtopic_id)
+             VALUES ($1, $2)
+             ON CONFLICT (user_id, subtopic_id) DO UPDATE
+             SET opened_at = NOW()
+             WHERE notes_progress.completed_at IS NULL`,
+            [userId, lessonId]
+        );
+
+        const state = await pool.query(
+            'SELECT opened_at, completed_at FROM notes_progress WHERE user_id = $1 AND subtopic_id = $2',
+            [userId, lessonId]
+        );
+
+        res.json({
+            opened_at: state.rows[0].opened_at,
+            completed_at: state.rows[0].completed_at,
+            seconds_needed: secondsNeededToRead(noteContent)
+        });
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// Records that the student reached the end of the notes. The page decides "reached the end" (it's the only one
+// that can see the scrolling); the server decides whether enough time has passed since the notes were opened.
+app.post('/subtopics/:id/notes/read', authenticateToken, async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    const userId = req.user.userId;
+
+    try {
+        const outcome = await withTransaction(async (client) => {
+            const lesson = await client.query('SELECT note_content FROM subtopics WHERE id = $1 AND is_published', [lessonId]);
+
+            if (lesson.rowCount === 0) {
+                throw new Refusal(404, { error: 'Lesson not found.' });
+            }
+
+            const noteContent = lesson.rows[0].note_content;
+
+            if (!hasNotes(noteContent)) {
+                throw new Refusal(409, { error: 'This lesson has no notes.', code: 'LESSON_HAS_NO_NOTES' });
+            }
+
+            const found = await client.query(
+                `SELECT completed_at, EXTRACT(EPOCH FROM (NOW() - opened_at)) AS seconds_open
+                 FROM notes_progress
+                 WHERE user_id = $1 AND subtopic_id = $2
+                 FOR UPDATE`,
+                [userId, lessonId]
+            );
+
+            if (found.rowCount === 0) {
+                throw new Refusal(409, { error: 'Open the notes before finishing them.', code: 'NOTES_NOT_OPENED' });
+            }
+
+            let completedAt = found.rows[0].completed_at;
+            const secondsNeeded = secondsNeededToRead(noteContent);
+
+            if (completedAt === null) {
+                const secondsOpen = Number(found.rows[0].seconds_open);
+
+                if (secondsOpen < secondsNeeded) {
+                    throw new Refusal(409, {
+                        error: 'Keep reading: the notes have not been open long enough yet.',
+                        code: 'NOTES_TOO_SOON',
+                        seconds_left: Math.ceil(secondsNeeded - secondsOpen)
+                    });
+                }
+
+                const marked = await client.query(
+                    `UPDATE notes_progress SET completed_at = NOW()
+                     WHERE user_id = $1 AND subtopic_id = $2
+                     RETURNING completed_at`,
+                    [userId, lessonId]
+                );
+
+                completedAt = marked.rows[0].completed_at;
+            }
+
+            return {
+                completed_at: completedAt,
+                seconds_needed: secondsNeeded,
+                lesson_completed_at: await completeLessonIfDone(client, userId, lessonId)
+            };
+        });
+
+        res.json(outcome);
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// The student's progress on one lesson, part by part, for the study page: each video's watched seconds and the notes.
+app.get('/subtopics/:id/progress', authenticateToken, async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    const userId = req.user.userId;
+
+    try {
+        const lesson = await pool.query('SELECT note_content FROM subtopics WHERE id = $1 AND is_published', [lessonId]);
+
+        if (lesson.rowCount === 0) {
+            return res.status(404).json({ error: 'Lesson not found.' });
+        }
+
+        const noteContent = lesson.rows[0].note_content;
+
+        // Every video in the lesson, with zeros for the ones the student hasn't started (LEFT JOIN).
+        const videos = await pool.query(
+            `SELECT lv.id AS video_id,
+                    lv.duration_seconds,
+                    vp.completed_at,
+                    (SELECT COALESCE(SUM(upper(piece) - lower(piece)), 0) FROM unnest(vp.watched) AS piece)::int AS watched_seconds
+             FROM lesson_videos AS lv
+             LEFT JOIN video_progress AS vp ON vp.video_id = lv.id AND vp.user_id = $1
+             WHERE lv.subtopic_id = $2
+             ORDER BY lv.position`,
+            [userId, lessonId]
+        );
+
+        const notes = hasNotes(noteContent)
+            ? await pool.query(
+                'SELECT opened_at, completed_at FROM notes_progress WHERE user_id = $1 AND subtopic_id = $2',
+                [userId, lessonId]
+            )
+            : null;
+
+        const completion = await pool.query(
+            'SELECT completed_at FROM lesson_progress WHERE user_id = $1 AND subtopic_id = $2',
+            [userId, lessonId]
+        );
+
+        res.json({
+            lesson_completed_at: completion.rows[0]?.completed_at ?? null,
+            notes: notes === null ? null : {
+                opened_at: notes.rows[0]?.opened_at ?? null,
+                completed_at: notes.rows[0]?.completed_at ?? null,
+                seconds_needed: secondsNeededToRead(noteContent)
+            },
+            videos: videos.rows.map((video) => ({
+                video_id: video.video_id,
+                duration_seconds: video.duration_seconds,
+                seconds_needed: video.duration_seconds === null ? null : secondsNeededToWatch(video.duration_seconds),
+                watched_seconds: video.watched_seconds,
+                completed_at: video.completed_at
+            }))
+        });
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
 // ---------- Admin (admins only) ----------
 
 // One gate for everything under /admin, so a route added later can't forget it.
