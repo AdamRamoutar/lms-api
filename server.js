@@ -808,6 +808,89 @@ app.get('/subjects/:id/progress', authenticateToken, async (req, res) => {
     }
 });
 
+// Where the student should go next in a subject, for the course page's Continue button. The lesson they were last busy
+// with, if it isn't finished; otherwise the first unfinished lesson after it in course order (or from the start).
+// A student who hasn't begun gets the first lesson. Only live lessons count.
+app.get('/subjects/:id/continue', authenticateToken, async (req, res) => {
+    const subjectId = parsePositiveInt(req.params.id);
+
+    if (subjectId === null) {
+        return res.status(400).json({ error: 'Invalid subject id.' });
+    }
+
+    try {
+        // Every live lesson in course order, each with whether it's complete and the student's latest activity on it.
+        // GREATEST skips empty values, so a lesson only has a time if something happened on it.
+        const result = await pool.query(
+            `SELECT st.id, st.title, t.id AS topic_id, t.title AS topic_title,
+                    (lp.completed_at IS NOT NULL) AS is_complete,
+                    GREATEST(
+                        lp.completed_at,
+                        np.opened_at,
+                        np.completed_at,
+                        (SELECT MAX(vp.last_report_at)
+                         FROM video_progress AS vp
+                         JOIN lesson_videos AS lv ON lv.id = vp.video_id
+                         WHERE lv.subtopic_id = st.id AND vp.user_id = $1)
+                    ) AS last_activity_at
+             FROM subtopics AS st
+             JOIN topics AS t ON t.id = st.topic_id
+             JOIN modules AS m ON m.id = t.module_id
+             LEFT JOIN lesson_progress AS lp ON lp.subtopic_id = st.id AND lp.user_id = $1
+             LEFT JOIN notes_progress AS np ON np.subtopic_id = st.id AND np.user_id = $1
+             WHERE m.subject_id = $2 AND st.is_published
+             ORDER BY m.position, t.position, st.position`,
+            [req.user.userId, subjectId]
+        );
+
+        const lessons = result.rows;
+
+        if (lessons.length === 0) {
+            return res.json({ kind: 'empty', lesson: null });
+        }
+
+        // The lesson the student touched most recently, or -1 if they haven't touched any.
+        let latestIndex = -1;
+
+        lessons.forEach((lesson, index) => {
+            if (lesson.last_activity_at
+                && (latestIndex === -1 || lesson.last_activity_at > lessons[latestIndex].last_activity_at)) {
+                latestIndex = index;
+            }
+        });
+
+        const isUnfinished = (lesson) => !lesson.is_complete;
+        let kind;
+        let next;
+
+        if (latestIndex === -1) {
+            kind = 'start';
+            next = lessons.find(isUnfinished) ?? null;
+        }
+        else if (isUnfinished(lessons[latestIndex])) {
+            kind = 'continue';
+            next = lessons[latestIndex];
+        }
+        else {
+            kind = 'next';
+            next = lessons.slice(latestIndex + 1).find(isUnfinished) ?? lessons.find(isUnfinished) ?? null;
+        }
+
+        if (next === null) {
+            return res.json({ kind: 'done', lesson: null });
+        }
+
+        res.json({
+            kind,
+            lesson: { id: next.id, title: next.title, topic_id: next.topic_id, topic_title: next.topic_title }
+        });
+    }
+    catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
 // ---------- Verified progress (logged-in students only) ----------
 
 // What "finished" means. The page reports what happened; these rules, on the server, decide what counts.
