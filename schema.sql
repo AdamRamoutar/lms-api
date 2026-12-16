@@ -65,7 +65,7 @@ CREATE TABLE lesson_videos (
     subtopic_id INTEGER NOT NULL REFERENCES subtopics(id) ON DELETE CASCADE,
     title VARCHAR(255),
     bunny_video_id UUID NOT NULL,
-    duration_seconds INTEGER,
+    duration_seconds INTEGER NOT NULL,
     position INTEGER NOT NULL,
     CONSTRAINT lesson_video_duration_is_positive CHECK (duration_seconds > 0),
     CONSTRAINT unique_video_position_per_lesson UNIQUE (subtopic_id, position)
