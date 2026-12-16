@@ -714,71 +714,6 @@ app.get('/subtopics/:id', optionalAuth, async (req, res) => {
 
 // ---------- Progress (logged-in students only) ----------
 
-// Marks a lesson complete for the logged-in student. Safe to repeat: a second request changes nothing.
-// The student comes from the token and never from the request, so nobody can mark progress for someone else.
-app.put('/subtopics/:id/progress', authenticateToken, async (req, res) => {
-    const lessonId = parsePositiveInt(req.params.id);
-
-    if (lessonId === null) {
-        return res.status(400).json({ error: 'Invalid lesson id.' });
-    }
-
-    try {
-        // A draft isn't visible to students, so it can't be completed either.
-        const lesson = await pool.query('SELECT 1 FROM subtopics WHERE id = $1 AND is_published', [lessonId]);
-
-        if (lesson.rowCount === 0) {
-            return res.status(404).json({ error: 'Lesson not found.' });
-        }
-
-        await pool.query(
-            `INSERT INTO lesson_progress (user_id, subtopic_id)
-             VALUES ($1, $2)
-             ON CONFLICT (user_id, subtopic_id) DO NOTHING`,
-            [req.user.userId, lessonId]
-        );
-
-        res.json({ message: 'Lesson marked as complete.' });
-    }
-    catch (err) {
-        // 23503 is a foreign key violation. Which key failed says whether the lesson or the account is missing.
-        if (err.code === '23503' && err.constraint === 'lesson_progress_subtopic_id_fkey') {
-            return res.status(404).json({ error: 'Lesson not found.' });
-        }
-
-        // The token still verifies for up to an hour after an account is deleted, so to the page this is an invalid login.
-        if (err.code === '23503' && err.constraint === 'lesson_progress_user_id_fkey') {
-            return rejectToken(res, 'INVALID_TOKEN');
-        }
-
-        console.error(err);
-        res.status(500).json({ error: 'Internal server error' });
-    }
-});
-
-// Marks a lesson incomplete again. Safe to repeat: deleting a row that isn't there is not an error.
-app.delete('/subtopics/:id/progress', authenticateToken, async (req, res) => {
-    const lessonId = parsePositiveInt(req.params.id);
-
-    if (lessonId === null) {
-        return res.status(400).json({ error: 'Invalid lesson id.' });
-    }
-
-    try {
-        await pool.query(
-            `DELETE FROM lesson_progress
-             WHERE user_id = $1 AND subtopic_id = $2`,
-            [req.user.userId, lessonId]
-        );
-
-        res.json({ message: 'Lesson marked as incomplete.' });
-    }
-    catch (err) {
-        console.error(err);
-        res.status(500).json({ error: 'Internal server error' });
-    }
-});
-
 // The logged-in student's completed lessons in one subject, each with its topic, so a page can count them per topic.
 // A subject with no progress, or one that doesn't exist, returns an empty list: the answer is "nothing completed".
 app.get('/subjects/:id/progress', authenticateToken, async (req, res) => {
@@ -1032,11 +967,6 @@ app.post('/videos/:id/watch', authenticateToken, async (req, res) => {
 
             const lessonId = found.rows[0].subtopic_id;
             const durationSeconds = found.rows[0].duration_seconds;
-
-            // Without its length, 90% can't be checked, so nothing is recorded until an admin's save fills it in.
-            if (durationSeconds === null) {
-                throw new Refusal(409, { error: 'This video cannot be tracked yet.', code: 'VIDEO_LENGTH_UNKNOWN' });
-            }
 
             const read = readWatchedRanges(body, durationSeconds);
 
@@ -1298,7 +1228,7 @@ app.get('/subtopics/:id/progress', authenticateToken, async (req, res) => {
             videos: videos.rows.map((video) => ({
                 video_id: video.video_id,
                 duration_seconds: video.duration_seconds,
-                seconds_needed: video.duration_seconds === null ? null : secondsNeededToWatch(video.duration_seconds),
+                seconds_needed: secondsNeededToWatch(video.duration_seconds),
                 watched_seconds: video.watched_seconds,
                 completed_at: video.completed_at
             }))
@@ -1714,46 +1644,6 @@ app.patch('/admin/videos/:id', async (req, res) => {
         });
 
         res.json(video);
-    }
-    catch (err) {
-        handleAdminError(res, err);
-    }
-});
-
-// Fills in the length of every video that doesn't have one yet, by asking Bunny. Safe to run again: videos that
-// already have a length are skipped. Run once after 5h-1, and again if Bunny was still processing a video.
-app.post('/admin/videos/fill-lengths', async (req, res) => {
-    try {
-        const missing = await pool.query(
-            'SELECT id, bunny_video_id FROM lesson_videos WHERE duration_seconds IS NULL ORDER BY id'
-        );
-
-        const filled = [];
-        const failed = [];
-
-        // One at a time, so a big library never floods Bunny with requests.
-        for (const video of missing.rows) {
-            try {
-                const seconds = await fetchBunnyVideoLength(video.bunny_video_id);
-
-                await pool.query(
-                    'UPDATE lesson_videos SET duration_seconds = $2 WHERE id = $1 AND duration_seconds IS NULL',
-                    [video.id, seconds]
-                );
-
-                filled.push({ id: video.id, duration_seconds: seconds });
-            }
-            catch (err) {
-                // A video Bunny can't describe is reported and skipped. Anything else (like a wrong key) stops the run.
-                if (!(err instanceof Refusal)) {
-                    throw err;
-                }
-
-                failed.push({ id: video.id, error: err.body.error });
-            }
-        }
-
-        res.json({ filled, failed });
     }
     catch (err) {
         handleAdminError(res, err);
