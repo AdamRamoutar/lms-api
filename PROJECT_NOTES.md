@@ -1,13 +1,13 @@
 # Carivo project notes
 
-Last updated: 2026-12-16
+Last updated: 2026-12-23
 
 Carivo is a Caribbean exam-prep site (SEA, CSEC, CAPE). Students browse levels, subjects, sections, topics and lessons (video and notes). Parents will pay a subscription. Most students are minors, so safeguarding comes first.
 
 ## Current stage
 
-Finished: 5h, verified progress. A video counts once 90% of it is really played, notes count when read to the end after a minimum time, and the server decides when a lesson is complete. The course page has a Continue button and progress per section.
-Next: maths and formatting in notes.
+Finished: stage 6, maths and formatting in notes. Notes can have headings, lists, bold, italic and maths (drawn by KaTeX). The editor has a toolbar, a maths builder, smart paste from Word and Google Docs, a live preview, and a Hide panel button.
+Next: quizzes.
 
 ## How to work with me (the AI)
 
@@ -17,6 +17,7 @@ Next: maths and formatting in notes.
 - Hold my code to proper standards: clear names, loading, empty and error states, no leftover debugging, comments that explain why, `textContent` and never `innerHTML`.
 - Never put secrets in chat or screenshots: no passwords, tokens, API keys or connection strings. Don't paste `.env`.
 - Every turn follows this pattern: review what I pasted, name the bugs, give a numbered test table, then the commit commands. For long test lists, walk me through the setup and where to look.
+- After `git add`, if `git status` still shows anything under "Untracked files" or "Changes not staged", stop and check before committing.
 - I read `git diff` on its own before committing. I run `git status` before and after every commit, and expect "working tree clean" at the end. List every file in the `git add` command.
 - When a test fails, I give the test number, what I expected, what I saw, and the exact error text (Console, the request's Response tab, or Render's Logs).
 - Test habits: restart the API after editing `server.js` (Node reads it once), `node --check server.js`, hard refresh the browser (`Ctrl + Shift + R`).
@@ -35,6 +36,7 @@ Next: maths and formatting in notes.
 - Every lesson video is a Bunny Stream video from our library. No other hosts, no fallback.
 - Progress is secondary: if tracking fails, the lesson still shows and plays.
 - Other people's scripts are kept as our own copy in `js/vendor`, never loaded from someone else's server, because any script on our pages can read the login token.
+- Notes are plain text with simple marks. Pages build every element themselves with `textContent`. Only maths goes to KaTeX, with `trust: false` and size limits. Pasted HTML is only read (DOMParser), never put on the page.
 
 ## How we change the database
 
@@ -84,12 +86,13 @@ Codes: 401 `NO_TOKEN`, `TOKEN_EXPIRED`, `INVALID_TOKEN`. 403 `FORBIDDEN`. 409 `L
 
 - Pages (all must stay in the top folder, because `getSafeNextPage` only accepts plain `.html` names): `index.html` (landing placeholder that sends logged-in students to levels), `levels.html`, `subjects.html`, `course.html`, `content.html` (the study page), `login.html`, `register.html`, `admin.html`, `admin-content.html`.
 - `<body data-layout="auth|app|site">`, and `data-sidebar="collapsed"` on course and admin pages.
-- Shared scripts in `js/shared`: `config.js` (`API_URL`, `SITE_NAME`), `auth.js` (token helpers, `buildRequestHeaders`, `fetchCurrentUser`), `theme.js` (in the head), `nav.js`, `header.js` (`setUpPage`, the app shell), `level-details.js`, `cards.js`, `api.js` (`fetchJson`, `fetchAdminJson`, `sendAdminJson` which returns `{ ok, status, data }`), `admin-access.js` (admin access, toasts with an optional link, item notices, "where the admin was", shared wording), `attention.js` (the needs attention list), `drawer.js` (the phone drawer), `progress.js` (`postProgress` and `createWatchTracker`, the study page's video tracking).
+- Shared scripts in `js/shared`: `config.js` (`API_URL`, `SITE_NAME`), `auth.js` (token helpers, `buildRequestHeaders`, `fetchCurrentUser`), `theme.js` (in the head), `nav.js`, `header.js` (`setUpPage`, the app shell), `level-details.js`, `cards.js`, `api.js` (`fetchJson`, `fetchAdminJson`, `sendAdminJson` which returns `{ ok, status, data }`), `admin-access.js` (admin access, toasts with an optional link, item notices, "where the admin was", shared wording), `attention.js` (the needs attention list), `drawer.js` (the phone drawer), `progress.js` (`postProgress` and `createWatchTracker`, the study page's video tracking), `notes-format.js` (`formatNotes`, used by the study page and the editor preview; each formula records where it came from in `data-source-start` and `data-source-end`), `notes-editor.js` (`createNotesEditor`: the toolbar, the maths builder dialog, smart paste and the preview).
 - `js/vendor/playerjs.min.js`: our own copy of Bunny's Player.js. To update it, download the latest from Bunny, check it, and commit the new copy.
-- Script order: `config`, `auth`, `nav`, `header`, the others, then the page's own script last. On the study page: `api`, then `vendor/playerjs.min.js`, then `progress`, then `content`.
+- `js/vendor/katex/`: our own copy of KaTeX 0.19.1 (`katex.min.js`, `katex.min.css`, `fonts/`). The CSS must sit next to the `fonts` folder. Without the CSS, maths shows doubled (like "43" beside ¾).
+- Script order: `config`, `auth`, `nav`, `header`, the others, then the page's own script last. On the study page: `api`, then `vendor/playerjs.min.js`, then `progress`, then `vendor/katex/katex.min.js`, then `notes-format`, then `content`. On the admin content page: the shared scripts, then `vendor/katex/katex.min.js`, `notes-format`, `notes-editor`, then `admin-content`. Both pages load `js/vendor/katex/katex.min.css` before `styles.css`.
 - Page scripts in `js/pages`: one per page.
 - One stylesheet, `css/styles.css`, with design tokens for light and dark themes. Media queries stay at the end of their section.
-- Admin content page: `currentTree` holds the data, and `renderTree()` redraws `treeContainer` from it. The rule: ask the server, update `currentTree`, then `renderTree()`. Edit structure mode, the ⋯ menu, slide animations on move, a delete dialog, the breadcrumb with "Show in structure", the subject overview, and a resizable side panel (width saved in `localStorage`).
+- Admin content page: a Hide panel button beside "Back to admin" (remembered in `localStorage`; "Show in structure" brings the panel back). `currentTree` holds the data, and `renderTree()` redraws `treeContainer` from it. The rule: ask the server, update `currentTree`, then `renderTree()`. Edit structure mode, the ⋯ menu, slide animations on move, a delete dialog, the breadcrumb with "Show in structure", the subject overview, and a resizable side panel (width saved in `localStorage`).
 - Study page: the Bunny player in a 16:9 frame, a video picker when there are several, no autoplay. `lessonProgress` holds the student's progress and `refreshProgressUi()` draws every mark from it (badge, panel ticks, video list ticks, progress lines). The tracker starts with `queueMicrotask`, once the iframe is in the page, inside a try/catch. Notes use an invisible `.notes-end` line and an IntersectionObserver.
 - Course page: overall bar, topic and section percentages, and the Continue block (`createContinueBlock()`) in the panel and on the overview. The panel's click listener only handles `a[data-topic-id]` and `a[data-about]`.
 - Patterns: build elements with `createElement` and `textContent`, update one place from one function, `history.pushState` for in-page navigation, `details` and `summary` for outlines, a stale-answer counter or `isConnected` check for async work, messages that fade or clear when you click away, `aria-current`, `aria-pressed` and `aria-expanded` drive the styles, `role="status"` for announcements, browser storage wrapped in try/catch.
@@ -104,15 +107,17 @@ Codes: 401 `NO_TOKEN`, `TOKEN_EXPIRED`, `INVALID_TOKEN`. 403 `FORBIDDEN`. 409 `L
 - No on/off switch for progress. Students see progress per section and topic, so focusing on one area still shows real progress. "My subjects" can come later.
 - Teachers: a paid trial lesson first, then a fee per accepted lesson paid monthly. A monthly bonus pool (20% of net revenue) is shared by qualified completions, with each paying student's share split among the teachers that student used. Profiles show a photo, a bio and one business contact link, never a personal phone number. A lawyer writes the contract.
 - Launch with 5 to 6 mostly complete subjects, and the pool tracking working. A small calendar (pick subjects, exam countdown) is a stretch item. Flashcards come after launch.
-- Notes are plain text for now. Maths rendering and simple formatting come next.
+- Notes marks: `# Heading`, `## Smaller heading`, `- item`, `1. item`, `**bold**`, `*italic*`, `$maths$`, `$$ maths on its own line $$`, and `\$` `\*` `\\` for the plain characters. Money is safe: "$5 and $10" stays text (the opening `$` must be followed by a non-space, the closing one can't be followed by a digit). `3*4` stays as typed. Old plain notes look the same as before.
+- The maths builder is our own, built on KaTeX: a box per kind (fraction, power, root, or maths code) with a live drawing, and clicking maths in the preview reopens it. MathLive could replace it later without changing any notes.
+- Smart paste keeps headings, lists, bold and italic from Word and Google Docs. Pictures and Word equations show as `[picture not copied]`. Ctrl + Shift + V pastes plain text.
 
 ## Roadmap
 
-Done: notes app, API and database, login, themes, the app shell and phone layout, levels, subjects, course page, study page, phone drawer, roles, drafts, several videos, the admin API, the admin pages, tree editing (5f-6), the needs attention list (5f-7), the inline Bunny player (5g), and verified progress with Continue and section progress (5h).
+Done: notes app, API and database, login, themes, the app shell and phone layout, levels, subjects, course page, study page, phone drawer, roles, drafts, several videos, the admin API, the admin pages, tree editing (5f-6), the needs attention list (5f-7), the inline Bunny player (5g), verified progress with Continue and section progress (5h), and maths and formatting in notes (stage 6).
 
-Next: maths and formatting in notes.
+Next: quizzes.
 
-Before launch, in order: maths and formatting in notes, quizzes (with an editor and an import tool), teachers table and author on each lesson, subscriptions and a paid server (with Bunny token authentication), teacher pay report, landing page with the teachers' section, privacy and safety (terms, privacy policy, rate limiting, backups, password reset, lowercase emails), real content. Stretch: my subjects and exam countdown.
+Before launch, in order: quizzes (with an editor and an import tool), teachers table and author on each lesson, subscriptions and a paid server (with Bunny token authentication), teacher pay report, landing page with the teachers' section, privacy and safety (terms, privacy policy, rate limiting, backups, password reset, lowercase emails), real content. Stretch: my subjects and exam countdown.
 
 After launch: student flashcards, a full calendar, points and badges, profiles and bookmarks, leaderboards, chat, quiz battles, an AI study helper, analytics, version history, drag-and-drop reordering in the admin tree.
 
@@ -125,4 +130,3 @@ Housekeeping: delete the Neon backup branches (`backup-before-bunny`, `backup-be
 - Which Bunny delivery region Caribbean viewers are billed as (ask Bunny support).
 - Payment provider for the countries served.
 - How video tracking behaves on phones with the screen locked or the browser in the background (test on a real phone before launch).
-
