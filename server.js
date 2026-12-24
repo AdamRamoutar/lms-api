@@ -32,6 +32,20 @@ const VIDEO_COLUMNS = 'id, title, bunny_video_id, duration_seconds, position';
 
 const BUNNY_VIDEO_ERROR = 'A video must be a Bunny Stream video from this library: paste its embed address or its video ID.';
 
+// Quizzes: size limits on every text, so one request can't fill the database or make a quiz too long to sit.
+const QUIZ_PROMPT_MAX_LENGTH = 2000;
+const QUIZ_EXPLANATION_MAX_LENGTH = 2000;
+const QUIZ_OPTION_MAX_LENGTH = 500;
+const QUIZ_ANSWER_MAX_LENGTH = 100;       // a short answer is a number or a word
+const QUIZ_MIN_OPTIONS = 2;
+const QUIZ_MAX_OPTIONS = 6;               // A) to F)
+const QUIZ_MAX_ACCEPTED_ANSWERS = 10;
+const QUIZ_MAX_QUESTIONS = 100;           // per lesson: every attempt shows every question
+const QUIZ_IMPORT_MAX_LENGTH = 50000;     // stays under Express's 100 kB limit for a JSON body
+
+// The columns every question answer uses, written once so the routes can't drift apart.
+const QUESTION_COLUMNS = 'id, position, kind, prompt, explanation, accepted_answers, updated_at';
+
 // ---------- Setup ----------
 
 const app = express();
@@ -422,7 +436,8 @@ async function loadAdminLessons(client, topicId) {
     const result = await client.query(
         `SELECT st.id, st.title, st.position, st.is_free, st.is_published, st.updated_at,
                 (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
-                (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count
+                (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
+                (SELECT COUNT(*)::int FROM quiz_questions AS qq WHERE qq.subtopic_id = st.id) AS question_count
          FROM subtopics AS st
          WHERE st.topic_id = $1
          ORDER BY st.position`,
@@ -432,12 +447,470 @@ async function loadAdminLessons(client, topicId) {
     return result.rows;
 }
 
+// ---------- Quiz helpers ----------
+
+// Quiz text from an admin form or an import: real text, trimmed, no longer than the limit. Returns the text, or null.
+function cleanQuizText(value, maxLength) {
+    if (typeof value !== 'string') {
+        return null;
+    }
+
+    const text = value.trim();
+
+    return text !== '' && text.length <= maxLength ? text : null;
+}
+
+// "Not sent", null and [] all mean the same thing: an empty list. So the editor can always send both lists.
+function isEmptyList(value) {
+    return value === undefined || value === null || (Array.isArray(value) && value.length === 0);
+}
+
+// The options of a multiple choice question: 2 to 6, each with text, all different, exactly one right.
+// Returns { ok: true, value } or { ok: false, error }.
+function cleanOptions(value) {
+    if (!Array.isArray(value) || value.length < QUIZ_MIN_OPTIONS || value.length > QUIZ_MAX_OPTIONS) {
+        return { ok: false, error: `A multiple choice question needs ${QUIZ_MIN_OPTIONS} to ${QUIZ_MAX_OPTIONS} options.` };
+    }
+
+    const options = [];
+    const textsSeen = new Set();
+
+    for (const entry of value) {
+        // entry?.text is undefined for anything that isn't an object, so it fails the text check below.
+        const text = cleanQuizText(entry?.text, QUIZ_OPTION_MAX_LENGTH);
+
+        if (text === null) {
+            return { ok: false, error: `Every option needs text, up to ${QUIZ_OPTION_MAX_LENGTH} characters.` };
+        }
+
+        if (typeof entry.is_correct !== 'boolean') {
+            return { ok: false, error: 'Each option must say whether it is the right one (is_correct true or false).' };
+        }
+
+        // Two options that look the same would make the question unfair, so they're refused.
+        const textKey = text.toLowerCase();
+
+        if (textsSeen.has(textKey)) {
+            return { ok: false, error: 'Two options have the same text. Each option must be different.' };
+        }
+
+        textsSeen.add(textKey);
+        options.push({ text, is_correct: entry.is_correct });
+    }
+
+    // The database allows at most one right option. "Exactly one" spans rows, so it's checked here.
+    if (options.filter((option) => option.is_correct).length !== 1) {
+        return { ok: false, error: 'Mark exactly one option as the right answer.' };
+    }
+
+    return { ok: true, value: options };
+}
+
+// The accepted answers of a short answer question: 1 to 10, each with text. Repeats are dropped quietly,
+// because "0.5" twice is a slip, not a problem worth stopping the save for.
+// Returns { ok: true, value } or { ok: false, error }.
+function cleanAcceptedAnswers(value) {
+    if (!Array.isArray(value) || value.length === 0) {
+        return { ok: false, error: 'A short answer question needs at least one accepted answer.' };
+    }
+
+    if (value.length > QUIZ_MAX_ACCEPTED_ANSWERS) {
+        return { ok: false, error: `A question can have up to ${QUIZ_MAX_ACCEPTED_ANSWERS} accepted answers.` };
+    }
+
+    const answers = [];
+    const answersSeen = new Set();
+
+    for (const entry of value) {
+        const answer = cleanQuizText(entry, QUIZ_ANSWER_MAX_LENGTH);
+
+        if (answer === null) {
+            return { ok: false, error: `Every accepted answer needs text, up to ${QUIZ_ANSWER_MAX_LENGTH} characters.` };
+        }
+
+        const answerKey = answer.toLowerCase();
+
+        if (!answersSeen.has(answerKey)) {
+            answersSeen.add(answerKey);
+            answers.push(answer);
+        }
+    }
+
+    return { ok: true, value: answers };
+}
+
+// Checks one question, as an admin sent it or as the import read it, and returns it ready to store.
+// This is the one definition of a valid question: add, edit and import all use it.
+// Returns { ok: true, value: { kind, prompt, explanation, accepted_answers, options } } or { ok: false, error }.
+function cleanQuestion(body) {
+    const { kind } = body;
+
+    if (kind !== 'choice' && kind !== 'short') {
+        return { ok: false, error: 'kind must be "choice" or "short".' };
+    }
+
+    const prompt = cleanQuizText(body.prompt, QUIZ_PROMPT_MAX_LENGTH);
+
+    if (prompt === null) {
+        return { ok: false, error: `The question needs text, up to ${QUIZ_PROMPT_MAX_LENGTH} characters.` };
+    }
+
+    // The explanation is optional: not sent, null and blank all mean "no explanation".
+    let explanation = '';
+
+    if (body.explanation !== undefined && body.explanation !== null) {
+        if (typeof body.explanation !== 'string' || body.explanation.trim().length > QUIZ_EXPLANATION_MAX_LENGTH) {
+            return { ok: false, error: `The explanation must be text, up to ${QUIZ_EXPLANATION_MAX_LENGTH} characters.` };
+        }
+
+        explanation = body.explanation.trim();
+    }
+
+    if (kind === 'choice') {
+        // Refused rather than ignored, so a page that sent both can't believe both were saved.
+        if (!isEmptyList(body.accepted_answers)) {
+            return { ok: false, error: 'A multiple choice question has options, not accepted answers.' };
+        }
+
+        const options = cleanOptions(body.options);
+
+        if (!options.ok) {
+            return options;
+        }
+
+        return { ok: true, value: { kind, prompt, explanation, accepted_answers: [], options: options.value } };
+    }
+
+    if (!isEmptyList(body.options)) {
+        return { ok: false, error: 'A short answer question has accepted answers, not options.' };
+    }
+
+    const answers = cleanAcceptedAnswers(body.accepted_answers);
+
+    if (!answers.ok) {
+        return answers;
+    }
+
+    return { ok: true, value: { kind, prompt, explanation, accepted_answers: answers.value, options: [] } };
+}
+
+// The markers of the import format (see QUIZ_PLAN.md). Options are capitals only, so a line like
+// "a) find x" inside a question stays part of the question.
+const IMPORT_QUESTION_LINE = /^Q:\s*(.*)$/i;
+const IMPORT_OPTION_LINE = /^(\*?)\s*([A-F])\)\s*(.*)$/;
+const IMPORT_ANSWER_LINE = /^Answer:\s*(.*)$/i;
+const IMPORT_EXPLAIN_LINE = /^Explain:\s*(.*)$/i;
+const IMPORT_OPTION_LETTERS = 'ABCDEF';
+
+// Accepted answers are split on a bar with a space each side, so an answer like |-3| stays whole.
+const IMPORT_ANSWER_SEPARATOR = ' | ';
+
+// The first problem with a question's option letters: they must run A), B), C)... with none repeated or skipped.
+// Only the first is reported, so one slip doesn't give a list of problems. Returns the message, or null.
+function findOptionLetterProblem(draft) {
+    const lettersSeen = new Set();
+
+    for (const [index, option] of draft.options.entries()) {
+        if (lettersSeen.has(option.letter)) {
+            return `Question ${draft.number} has two ${option.letter}) options.`;
+        }
+
+        const expected = IMPORT_OPTION_LETTERS[index];
+
+        if (option.letter !== expected) {
+            return `Question ${draft.number}'s options skip a letter or are out of order: expected ${expected}), found ${option.letter}).`;
+        }
+
+        lettersSeen.add(option.letter);
+    }
+
+    return null;
+}
+
+// The problems with how one imported question is written (its markers), before its content is checked.
+function findDraftProblems(draft) {
+    const problems = [];
+    const number = draft.number;
+    const hasOptions = draft.options.length > 0;
+    const hasAnswer = draft.answerLines.length > 0;
+
+    if (draft.promptLines.join('\n').trim() === '') {
+        problems.push(`Question ${number} has no question text after Q:.`);
+    }
+
+    if (hasOptions && hasAnswer) {
+        problems.push(`Question ${number} has both options and an Answer line.`);
+    }
+    else if (!hasOptions && !hasAnswer) {
+        problems.push(`Question ${number} has no options and no Answer line.`);
+    }
+    else if (hasOptions) {
+        if (draft.options.length === 1) {
+            problems.push(`Question ${number} has only one option.`);
+        }
+        else if (draft.options.length > QUIZ_MAX_OPTIONS) {
+            problems.push(`Question ${number} has more than ${QUIZ_MAX_OPTIONS} options.`);
+        }
+
+        const starCount = draft.options.filter((option) => option.isCorrect).length;
+
+        if (starCount === 0) {
+            problems.push(`Question ${number} has no right answer marked with *.`);
+        }
+        else if (starCount > 1) {
+            problems.push(`Question ${number} has more than one answer marked with *.`);
+        }
+
+        const letterProblem = findOptionLetterProblem(draft);
+
+        if (letterProblem) {
+            problems.push(letterProblem);
+        }
+    }
+
+    if (draft.answerLines.length > 1) {
+        problems.push(`Question ${number} has more than one Answer line. Put every accepted answer on one line, separated by | (a space each side).`);
+    }
+
+    if (draft.explanations.length > 1) {
+        problems.push(`Question ${number} has more than one Explain line.`);
+    }
+
+    // An answer is one line, so text after it (that isn't a marker) has nowhere to go.
+    if (draft.hasTextAfterAnswer) {
+        problems.push(`Question ${number} has text after its Answer line. Start it with Explain:, or move it above the Answer line.`);
+    }
+
+    return problems;
+}
+
+// Reads pasted questions in the import format. Saves nothing: text in, { questions, problems } out.
+// questions are ready to store (each passed cleanQuestion). problems are { question: number or null, message }.
+// The server does the reading, so the format's rules live in one place.
+function parseQuizImport(text) {
+    const lines = text.replace(/\r\n?/g, '\n').split('\n');
+    const drafts = [];
+    const problems = [];
+    let draft = null;
+    // Where a line with no marker goes: the lines of the question, of the last option, or of the explanation.
+    // null after an Answer line, because an answer is one line.
+    let carryOn = null;
+    let reportedTextBeforeFirstQuestion = false;
+
+    lines.forEach((line, index) => {
+        const trimmed = line.trimStart();
+        const questionMatch = IMPORT_QUESTION_LINE.exec(trimmed);
+        const optionMatch = IMPORT_OPTION_LINE.exec(trimmed);
+        const answerMatch = IMPORT_ANSWER_LINE.exec(trimmed);
+        const explainMatch = IMPORT_EXPLAIN_LINE.exec(trimmed);
+
+        if (questionMatch) {
+            draft = {
+                number: drafts.length + 1,
+                promptLines: [questionMatch[1]],
+                options: [],
+                answerLines: [],
+                explanations: [],
+                hasTextAfterAnswer: false
+            };
+            drafts.push(draft);
+            carryOn = draft.promptLines;
+            return;
+        }
+
+        if (draft === null) {
+            // Only the first stray line is reported, so a pasted paragraph doesn't give a problem per line.
+            if (trimmed !== '' && !reportedTextBeforeFirstQuestion) {
+                problems.push({ question: null, message: `Line ${index + 1} comes before the first Q: line.` });
+                reportedTextBeforeFirstQuestion = true;
+            }
+            return;
+        }
+
+        if (optionMatch) {
+            const option = { letter: optionMatch[2], isCorrect: optionMatch[1] === '*', lines: [optionMatch[3]] };
+            draft.options.push(option);
+            carryOn = option.lines;
+            return;
+        }
+
+        if (answerMatch) {
+            draft.answerLines.push(answerMatch[1]);
+            carryOn = null;
+            return;
+        }
+
+        if (explainMatch) {
+            const explanationLines = [explainMatch[1]];
+            draft.explanations.push(explanationLines);
+            carryOn = explanationLines;
+            return;
+        }
+
+        // Blank lines are kept too, so a question can have paragraphs or a $$ ... $$ block. The ends are trimmed later.
+        if (carryOn !== null) {
+            carryOn.push(line);
+        }
+        else if (trimmed !== '') {
+            draft.hasTextAfterAnswer = true;
+        }
+    });
+
+    if (drafts.length === 0) {
+        problems.push({ question: null, message: 'No questions found. Each question starts with Q:.' });
+    }
+
+    const questions = [];
+
+    for (const current of drafts) {
+        const draftProblems = findDraftProblems(current);
+
+        if (draftProblems.length > 0) {
+            draftProblems.forEach((message) => problems.push({ question: current.number, message }));
+            continue;
+        }
+
+        const isChoice = current.options.length > 0;
+        const fields = {
+            prompt: current.promptLines.join('\n'),
+            explanation: current.explanations.length === 1 ? current.explanations[0].join('\n') : ''
+        };
+
+        // The same check as the editor's, so an imported question can never be one the editor would refuse.
+        const cleaned = cleanQuestion(isChoice
+            ? {
+                ...fields,
+                kind: 'choice',
+                options: current.options.map((option) => ({ text: option.lines.join('\n'), is_correct: option.isCorrect }))
+            }
+            : { ...fields, kind: 'short', accepted_answers: current.answerLines[0].split(IMPORT_ANSWER_SEPARATOR) });
+
+        if (!cleaned.ok) {
+            problems.push({ question: current.number, message: `Question ${current.number}: ${cleaned.error}` });
+            continue;
+        }
+
+        questions.push(cleaned.value);
+    }
+
+    return { questions, problems };
+}
+
+// Why adding some questions would make the quiz too long, or null when they fit.
+function describeQuizOverflow(existingCount, addingCount) {
+    if (existingCount + addingCount <= QUIZ_MAX_QUESTIONS) {
+        return null;
+    }
+
+    if (addingCount === 1) {
+        return `A quiz can have up to ${QUIZ_MAX_QUESTIONS} questions, and this one is full.`;
+    }
+
+    return `This quiz has ${existingCount} questions, and adding ${addingCount} would make ${existingCount + addingCount}. A quiz can have up to ${QUIZ_MAX_QUESTIONS}.`;
+}
+
+// Puts each question's options (in order) inside it, in the shape every quiz answer uses.
+// Options come in a second query rather than a join, so each question appears once.
+async function attachOptions(client, questionRows) {
+    if (questionRows.length === 0) {
+        return [];
+    }
+
+    const result = await client.query(
+        `SELECT id, question_id, position, text, is_correct
+         FROM quiz_options
+         WHERE question_id = ANY($1::int[])
+         ORDER BY position`,
+        [questionRows.map((row) => row.id)]
+    );
+
+    return questionRows.map((row) => ({
+        ...row,
+        options: result.rows
+            .filter((option) => option.question_id === row.id)
+            .map(({ id, position, text, is_correct }) => ({ id, position, text, is_correct }))
+    }));
+}
+
+// A lesson's quiz in order, for the admin editor. Includes the right answers, so it's for admins only.
+async function loadQuiz(client, lessonId) {
+    const result = await client.query(
+        `SELECT ${QUESTION_COLUMNS} FROM quiz_questions WHERE subtopic_id = $1 ORDER BY position`,
+        [lessonId]
+    );
+
+    return attachOptions(client, result.rows);
+}
+
+// One question in the same shape, for the answers to add and edit.
+async function loadQuestion(client, questionId) {
+    const result = await client.query(`SELECT ${QUESTION_COLUMNS} FROM quiz_questions WHERE id = $1`, [questionId]);
+    const [question] = await attachOptions(client, result.rows);
+
+    return question;
+}
+
+async function countQuestions(client, lessonId) {
+    const result = await client.query('SELECT COUNT(*)::int AS total FROM quiz_questions WHERE subtopic_id = $1', [lessonId]);
+
+    return result.rows[0].total;
+}
+
+// Saves a question's options at positions 1, 2, 3... One at a time, because they share one connection anyway.
+async function insertOptions(client, questionId, options) {
+    for (const [index, option] of options.entries()) {
+        await client.query(
+            'INSERT INTO quiz_options (question_id, position, text, is_correct) VALUES ($1, $2, $3, $4)',
+            [questionId, index + 1, option.text, option.is_correct]
+        );
+    }
+}
+
+// Saves a checked question (from cleanQuestion) at the end of a lesson's quiz, with its options. Returns its id.
+// The caller must hold the lesson's lock, so two saves can't take the same position.
+async function insertQuestion(client, lessonId, question) {
+    const result = await client.query(
+        `INSERT INTO quiz_questions (subtopic_id, position, kind, prompt, explanation, accepted_answers)
+         VALUES ($1, (SELECT COALESCE(MAX(position), 0) + 1 FROM quiz_questions WHERE subtopic_id = $1), $2, $3, $4, $5)
+         RETURNING id`,
+        [lessonId, question.kind, question.prompt, question.explanation, question.accepted_answers]
+    );
+    const questionId = result.rows[0].id;
+
+    await insertOptions(client, questionId, question.options);
+
+    return questionId;
+}
+
+// Locks the lesson a question belongs to and returns the lesson's id, or stops the request if there's no such question.
+// The question is looked for again after the lock, because another request may have deleted it while we waited.
+async function lockQuestionLesson(client, questionId) {
+    const found = await client.query('SELECT subtopic_id FROM quiz_questions WHERE id = $1', [questionId]);
+
+    if (found.rowCount === 0) {
+        throw new Refusal(404, { error: 'Question not found.' });
+    }
+
+    const lessonId = found.rows[0].subtopic_id;
+    await lockLesson(client, lessonId);
+
+    const stillThere = await client.query('SELECT 1 FROM quiz_questions WHERE id = $1', [questionId]);
+
+    if (stillThere.rowCount === 0) {
+        throw new Refusal(404, { error: 'Question not found.' });
+    }
+
+    return lessonId;
+}
+
 // The tables whose rows have an order within a parent. Table and column names can't be sent as values in a query,
 // so they come from this fixed list and never from a request.
 const ORDERED_TABLES = {
     modules: { parentTable: 'subjects', parentColumn: 'subject_id' },
     topics: { parentTable: 'modules', parentColumn: 'module_id' },
-    subtopics: { parentTable: 'topics', parentColumn: 'topic_id' }
+    subtopics: { parentTable: 'topics', parentColumn: 'topic_id' },
+    // Locking the parent lesson here is the same lock as lockLesson, so moves wait for adds, edits and deletes.
+    quiz_questions: { parentTable: 'subtopics', parentColumn: 'subtopic_id' }
 };
 
 // Moves a row one place up or down among the rows with the same parent. Returns the parent's id.
@@ -1279,6 +1752,7 @@ app.get('/admin/lessons/:id', async (req, res) => {
     try {
         const lessonResult = await pool.query(
             `SELECT st.id, st.title, st.note_content, st.position, st.is_free, st.is_published, st.updated_at,
+                    (SELECT COUNT(*)::int FROM quiz_questions AS qq WHERE qq.subtopic_id = st.id) AS question_count,
                     t.id AS topic_id, t.title AS topic_title,
                     s.id AS subject_id, s.name AS subject_name
              FROM subtopics AS st
@@ -1754,6 +2228,244 @@ app.delete('/admin/videos/:id', async (req, res) => {
     }
 });
 
+// ---------- Admin: quizzes ----------
+// A quiz isn't part of publishing (a lesson still needs notes or a video), so none of these check is_published.
+// Changes to a live lesson's quiz show at once, like edits to its notes.
+
+// A lesson's quiz in order, with the right answers, for the editor. Drafts are included.
+app.get('/admin/lessons/:id/quiz', async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    try {
+        const lessonResult = await pool.query('SELECT 1 FROM subtopics WHERE id = $1', [lessonId]);
+
+        if (lessonResult.rowCount === 0) {
+            return res.status(404).json({ error: 'Lesson not found.' });
+        }
+
+        res.json(await loadQuiz(pool, lessonId));
+    }
+    catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+// Adds a question, with its options or accepted answers, at the end of a lesson's quiz.
+app.post('/admin/lessons/:id/questions', async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    const cleaned = cleanQuestion(readBody(req));
+
+    if (!cleaned.ok) {
+        return res.status(400).json({ error: cleaned.error });
+    }
+
+    try {
+        const question = await withTransaction(async (client) => {
+            await lockLesson(client, lessonId);
+
+            // Counted under the lock, so two tabs can't both add the 100th question.
+            const overflow = describeQuizOverflow(await countQuestions(client, lessonId), 1);
+
+            if (overflow) {
+                throw new Refusal(409, { error: overflow, code: 'QUIZ_FULL' });
+            }
+
+            const questionId = await insertQuestion(client, lessonId, cleaned.value);
+            await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
+
+            return loadQuestion(client, questionId);
+        });
+
+        res.status(201).json(question);
+    }
+    catch (err) {
+        handleAdminError(res, err);
+    }
+});
+
+// Replaces a question with what was sent: the whole question every time, because its parts depend on each other
+// (changing kind changes whether it has options or accepted answers).
+// Past attempts keep their scores and right/wrong marks: edits never erase progress.
+app.put('/admin/questions/:id', async (req, res) => {
+    const questionId = parsePositiveInt(req.params.id);
+
+    if (questionId === null) {
+        return res.status(400).json({ error: 'Invalid question id.' });
+    }
+
+    const cleaned = cleanQuestion(readBody(req));
+
+    if (!cleaned.ok) {
+        return res.status(400).json({ error: cleaned.error });
+    }
+
+    try {
+        const question = await withTransaction(async (client) => {
+            const lessonId = await lockQuestionLesson(client, questionId);
+            const { kind, prompt, explanation, accepted_answers: acceptedAnswers, options } = cleaned.value;
+
+            await client.query(
+                `UPDATE quiz_questions
+                 SET kind = $2, prompt = $3, explanation = $4, accepted_answers = $5, updated_at = NOW()
+                 WHERE id = $1`,
+                [questionId, kind, prompt, explanation, acceptedAnswers]
+            );
+
+            // The options are rebuilt from scratch. That's safe because no attempt stores an option id:
+            // on purpose, nothing a student chose is kept.
+            await client.query('DELETE FROM quiz_options WHERE question_id = $1', [questionId]);
+            await insertOptions(client, questionId, options);
+            await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
+
+            return loadQuestion(client, questionId);
+        });
+
+        res.json(question);
+    }
+    catch (err) {
+        handleAdminError(res, err);
+    }
+});
+
+// Moves a question one place up or down. Sends back the whole quiz in its new order.
+// The lesson's "last edited" time isn't changed: students get the questions shuffled, so the order changes nothing they see.
+app.post('/admin/questions/:id/move', async (req, res) => {
+    const questionId = parsePositiveInt(req.params.id);
+
+    if (questionId === null) {
+        return res.status(400).json({ error: 'Invalid question id.' });
+    }
+
+    const direction = readBody(req).direction;
+
+    if (direction !== 'up' && direction !== 'down') {
+        return res.status(400).json({ error: 'direction must be "up" or "down".' });
+    }
+
+    try {
+        const questions = await withTransaction(async (client) => {
+            const lessonId = await moveWithinParent(client, 'quiz_questions', questionId, direction);
+
+            return loadQuiz(client, lessonId);
+        });
+
+        res.json(questions);
+    }
+    catch (err) {
+        handleAdminError(res, err);
+    }
+});
+
+// Deletes a question with its options. Its right/wrong marks in past attempts go too (CASCADE),
+// but those attempts keep their scores. The page asks before calling this.
+app.delete('/admin/questions/:id', async (req, res) => {
+    const questionId = parsePositiveInt(req.params.id);
+
+    if (questionId === null) {
+        return res.status(400).json({ error: 'Invalid question id.' });
+    }
+
+    try {
+        const questions = await withTransaction(async (client) => {
+            const lessonId = await lockQuestionLesson(client, questionId);
+
+            await client.query('DELETE FROM quiz_questions WHERE id = $1', [questionId]);
+            await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
+
+            return loadQuiz(client, lessonId);
+        });
+
+        res.json(questions);
+    }
+    catch (err) {
+        handleAdminError(res, err);
+    }
+});
+
+// Reads pasted questions in the import format (see QUIZ_PLAN.md).
+// With ?check=true it saves nothing and says what it found. Without it, it adds every question at the end,
+// or nothing at all if there's any problem (all or nothing, in one transaction).
+app.post('/admin/lessons/:id/questions/import', async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    const isCheck = req.query.check === 'true';
+    const text = readBody(req).text;
+
+    if (typeof text !== 'string' || text.trim() === '') {
+        return res.status(400).json({ error: 'Paste some questions to import.' });
+    }
+
+    if (text.length > QUIZ_IMPORT_MAX_LENGTH) {
+        return res.status(400).json({
+            error: `An import can be up to ${QUIZ_IMPORT_MAX_LENGTH} characters. Split it into smaller parts.`
+        });
+    }
+
+    // Read again on the real import too, because the text may have changed since the check.
+    const { questions, problems } = parseQuizImport(text);
+
+    try {
+        if (isCheck) {
+            const lessonResult = await pool.query('SELECT 1 FROM subtopics WHERE id = $1', [lessonId]);
+
+            if (lessonResult.rowCount === 0) {
+                return res.status(404).json({ error: 'Lesson not found.' });
+            }
+
+            const existingCount = await countQuestions(pool, lessonId);
+            const overflow = describeQuizOverflow(existingCount, questions.length);
+            const allProblems = overflow ? [...problems, { question: null, message: overflow }] : problems;
+
+            return res.json({ ok: allProblems.length === 0, problems: allProblems, questions, existing_count: existingCount });
+        }
+
+        if (problems.length > 0) {
+            return res.status(400).json({
+                error: 'Nothing was added. Fix the problems and check again.',
+                code: 'QUIZ_IMPORT_PROBLEMS',
+                problems
+            });
+        }
+
+        const quiz = await withTransaction(async (client) => {
+            await lockLesson(client, lessonId);
+
+            const overflow = describeQuizOverflow(await countQuestions(client, lessonId), questions.length);
+
+            if (overflow) {
+                throw new Refusal(409, { error: overflow, code: 'QUIZ_FULL' });
+            }
+
+            for (const question of questions) {
+                await insertQuestion(client, lessonId, question);
+            }
+
+            await client.query('UPDATE subtopics SET updated_at = NOW() WHERE id = $1', [lessonId]);
+
+            return loadQuiz(client, lessonId);
+        });
+
+        res.status(201).json({ added: questions.length, questions: quiz });
+    }
+    catch (err) {
+        handleAdminError(res, err);
+    }
+});
+
 // What deleting a lesson would remove, so the page can say so before it asks.
 app.get('/admin/lessons/:id/impact', async (req, res) => {
     const lessonId = parsePositiveInt(req.params.id);
@@ -1766,7 +2478,9 @@ app.get('/admin/lessons/:id/impact', async (req, res) => {
         const result = await pool.query(
             `SELECT st.title, st.is_published,
                 (SELECT COUNT(*):: int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
-            (SELECT COUNT(*)::int FROM lesson_progress AS lp WHERE lp.subtopic_id = st.id) AS students_completed
+            (SELECT COUNT(*)::int FROM lesson_progress AS lp WHERE lp.subtopic_id = st.id) AS students_completed,
+            (SELECT COUNT(*)::int FROM quiz_questions AS qq WHERE qq.subtopic_id = st.id) AS question_count,
+            (SELECT COUNT(*)::int FROM quiz_attempts AS qa WHERE qa.subtopic_id = st.id) AS quiz_attempt_count
              FROM subtopics AS st
              WHERE st.id = $1`,
             [lessonId]
@@ -1806,7 +2520,9 @@ app.delete('/admin/lessons/:id', async (req, res) => {
             // Counted before the delete, so the answer can say what was removed.
             const counts = await client.query(
                 `SELECT(SELECT COUNT(*):: int FROM lesson_videos WHERE subtopic_id = $1) AS videos,
-            (SELECT COUNT(*)::int FROM lesson_progress WHERE subtopic_id = $1) AS students_completed`,
+            (SELECT COUNT(*)::int FROM lesson_progress WHERE subtopic_id = $1) AS students_completed,
+            (SELECT COUNT(*)::int FROM quiz_questions WHERE subtopic_id = $1) AS questions,
+            (SELECT COUNT(*)::int FROM quiz_attempts WHERE subtopic_id = $1) AS quiz_attempts`,
                 [lessonId]
             );
 
@@ -1875,7 +2591,8 @@ app.get('/admin/subjects/:id/tree', async (req, res) => {
             pool.query(
                 `SELECT st.id, st.topic_id, st.title, st.position, st.is_free, st.is_published, st.updated_at,
     (COALESCE(btrim(st.note_content), '') <> '') AS has_notes,
-        (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count
+        (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
+        (SELECT COUNT(*)::int FROM quiz_questions AS qq WHERE qq.subtopic_id = st.id) AS question_count
                  FROM subtopics AS st
                  JOIN topics AS t ON t.id = st.topic_id
                  JOIN modules AS m ON m.id = t.module_id
@@ -2135,6 +2852,11 @@ app.get('/admin/modules/:id/impact', async (req, res) => {
                      JOIN subtopics AS s3 ON s3.id = lv.subtopic_id
                      JOIN topics AS t3 ON t3.id = s3.topic_id
                      WHERE t3.module_id = m.id) AS video_count,
+    (SELECT COUNT(*)::int
+                     FROM quiz_questions AS qq
+                     JOIN subtopics AS s4 ON s4.id = qq.subtopic_id
+                     JOIN topics AS t4 ON t4.id = s4.topic_id
+                     WHERE t4.module_id = m.id) AS question_count,
     (SELECT COUNT(DISTINCT lp.user_id):: int
                      FROM lesson_progress AS lp
                      JOIN subtopics AS s2 ON s2.id = lp.subtopic_id
@@ -2205,6 +2927,11 @@ app.delete('/admin/modules/:id', async (req, res) => {
                          JOIN subtopics AS st ON st.id = lv.subtopic_id
                          JOIN topics AS t ON t.id = st.topic_id
                          WHERE t.module_id = $1) AS videos,
+    (SELECT COUNT(*)::int
+                         FROM quiz_questions AS qq
+                         JOIN subtopics AS st ON st.id = qq.subtopic_id
+                         JOIN topics AS t ON t.id = st.topic_id
+                         WHERE t.module_id = $1) AS questions,
     (SELECT COUNT(DISTINCT lp.user_id):: int
                          FROM lesson_progress AS lp
                          JOIN subtopics AS st ON st.id = lp.subtopic_id
@@ -2346,6 +3073,10 @@ app.get('/admin/topics/:id/impact', async (req, res) => {
                      FROM lesson_videos AS lv
                      JOIN subtopics AS st ON st.id = lv.subtopic_id
                      WHERE st.topic_id = t.id) AS video_count,
+    (SELECT COUNT(*)::int
+                     FROM quiz_questions AS qq
+                     JOIN subtopics AS st ON st.id = qq.subtopic_id
+                     WHERE st.topic_id = t.id) AS question_count,
     (SELECT COUNT(DISTINCT lp.user_id):: int
                      FROM lesson_progress AS lp
                      JOIN subtopics AS st ON st.id = lp.subtopic_id
@@ -2406,6 +3137,10 @@ app.delete('/admin/topics/:id', async (req, res) => {
                          FROM lesson_videos AS lv
                          JOIN subtopics AS st ON st.id = lv.subtopic_id
                          WHERE st.topic_id = $1) AS videos,
+    (SELECT COUNT(*)::int
+                         FROM quiz_questions AS qq
+                         JOIN subtopics AS st ON st.id = qq.subtopic_id
+                         WHERE st.topic_id = $1) AS questions,
     (SELECT COUNT(DISTINCT lp.user_id):: int
                          FROM lesson_progress AS lp
                          JOIN subtopics AS st ON st.id = lp.subtopic_id

@@ -66,6 +66,10 @@ Under `/admin` (already admin-only): load a lesson's quiz; add, edit, move up an
 ### 7c. The quiz editor (admin page)
 A Quiz part in the lesson editor, under Videos, built like `createVideoManager`: the question list with Edit, move and delete; the add and edit form (type switch, question with the notes toolbar and maths builder, options with "this is the right one", accepted answers, explanation); and the Import box with Check and "Add N questions". Unsaved typing is protected like the video rows (`hasChanges` joins `editorHasChanges`). The tree's lesson line can say "quiz" in `describeLessonContent`.
 
+Notes for 7c, from reviewing 7b:
+- **The import check view lists each accepted answer separately** (for example as separate chips or list items, not joined into one line). Answers are split only on ` | ` with a space each side, so `0.5|1/2` without spaces is one answer, "0.5|1/2", which no student would type. Showing each answer on its own makes that slip visible before importing.
+- **The import help says lines of an explanation shouldn't start like an option** (`A)` to `F)`). A line that starts that way is read as a new option, so the explanation is cut short and the question gets an extra option. The check catches most cases (a short answer question then has "both options and an Answer line", and a repeated letter gives "has two A) options"), but not all: after options A) to C), an explanation line starting `D)` becomes a fourth, wrong option without any problem reported. So the help has to warn about it.
+
 ### 7d. Student API
 - Load a lesson's quiz for a student: questions and options only, never `is_correct` or `accepted_answers`.
 - Logged in: start an attempt (the server shuffles and stores the order), answer one question (marked, stored as right or wrong, and the answer sent back with the explanation), finish (score, best score, and the questions to look at again).
@@ -82,3 +86,77 @@ The best quiz score on each lesson row ("Quiz 80%") and on the quiz tab in the s
 ## Routes
 
 (Filled in after each API step, with the exact request and answer shapes.)
+
+### Admin (7b)
+
+All of these are under `/admin`, so they need an admin's token (401 and 403 as for every admin route). An id that isn't a positive whole number gives 400 `{ "error": "Invalid lesson id." }` or `"Invalid question id."`. Anything unexpected gives 500 `{ "error": "Internal server error" }`. None of them look at `is_published`: drafts and live lessons are edited the same way, and changes to a live quiz show at once.
+
+**A question**, as every answer below sends it:
+```json
+{
+  "id": 12,
+  "position": 1,
+  "kind": "choice",
+  "prompt": "What is $\\frac{1}{2} + \\frac{1}{4}$?",
+  "explanation": "Use 4 as the common denominator.",
+  "accepted_answers": [],
+  "updated_at": "2026-12-24T15:04:05.000Z",
+  "options": [
+    { "id": 40, "position": 1, "text": "$\\frac{2}{6}$", "is_correct": false },
+    { "id": 41, "position": 2, "text": "$\\frac{3}{4}$", "is_correct": true }
+  ]
+}
+```
+A `short` question has `"options": []` and its answers in `accepted_answers`, for example `["0.5", "1/2"]`. Options come in the teacher's order. `explanation` is `""` when there isn't one.
+
+**The body to add or edit a question** (the whole question every time):
+```json
+{ "kind": "choice", "prompt": "...", "explanation": "...", "options": [{ "text": "...", "is_correct": true }, { "text": "...", "is_correct": false }] }
+{ "kind": "short", "prompt": "...", "explanation": "...", "accepted_answers": ["0.5", "1/2"] }
+```
+- `kind`: `"choice"` or `"short"`.
+- `prompt`: text, trimmed, 1 to 2000 characters.
+- `explanation`: optional. Not sent, `null` and blank all mean none. Up to 2000 characters, trimmed.
+- `choice`: 2 to 6 `options`, each with `text` (1 to 500 characters, trimmed, none the same, ignoring case) and `is_correct` (must be `true` or `false`), exactly one `true`. `accepted_answers` must be left out, `null` or `[]`.
+- `short`: 1 to 10 `accepted_answers`, each text of 1 to 100 characters, trimmed. Repeats (ignoring case) are dropped quietly. `options` must be left out, `null` or `[]`.
+- Breaking any rule gives 400 `{ "error": "<the first problem, in plain words>" }`.
+
+| Route | Body | Success | Refusals |
+|---|---|---|---|
+| `GET /admin/lessons/:id/quiz` | | 200, the lesson's questions in order (`[]` when it has none) | 404 `Lesson not found.` |
+| `POST /admin/lessons/:id/questions` | add or edit body | 201, the new question (added at the end) | 400 the rule broken. 404 `Lesson not found.` 409 `QUIZ_FULL` (a quiz holds up to 100 questions) |
+| `PUT /admin/questions/:id` | add or edit body | 200, the question as saved. Its options are rebuilt, so they get new ids | 400 the rule broken. 404 `Question not found.` |
+| `POST /admin/questions/:id/move` | `{ "direction": "up" }` or `"down"` | 200, the whole quiz in its new order. Already first or last: 200 with nothing changed | 400 `direction must be "up" or "down".` 404 `Not found.` |
+| `DELETE /admin/questions/:id` | | 200, the questions that are left, in order | 404 `Question not found.` |
+| `POST /admin/lessons/:id/questions/import?check=true` | `{ "text": "<pasted questions>" }` | 200, the check (below). Saves nothing | 400 `Paste some questions to import.` or over 50,000 characters. 404 `Lesson not found.` |
+| `POST /admin/lessons/:id/questions/import` | `{ "text": "<pasted questions>" }` | 201 `{ "added": 3, "questions": [<the whole quiz, in order>] }` | 400 as above. 400 `QUIZ_IMPORT_PROBLEMS`. 404 `Lesson not found.` 409 `QUIZ_FULL` |
+
+Adding, editing, deleting and importing set the lesson's `updated_at`. Moving doesn't, because students get the questions shuffled anyway.
+
+**The import check's answer** (always 200, even when there are problems):
+```json
+{
+  "ok": false,
+  "existing_count": 4,
+  "problems": [
+    { "question": 3, "message": "Question 3 has no right answer marked with *." },
+    { "question": null, "message": "Line 1 comes before the first Q: line." }
+  ],
+  "questions": [
+    { "kind": "short", "prompt": "...", "explanation": "", "accepted_answers": ["4"], "options": [] }
+  ]
+}
+```
+- `ok` is `true` only when `problems` is empty.
+- `question` is the question's number in the pasted text (1 for the first `Q:`), or `null` for a problem that isn't about one question: text before the first `Q:`, no questions found, or too many questions for the quiz.
+- `questions` are the questions that were read without problems, ready to show back. They have no `id`, `position` or `updated_at` yet, and their options have only `text` and `is_correct`. When some questions have problems, the others are still listed, so the page can show both.
+- `existing_count` is how many questions the quiz has now, so the page can say "Add 3 questions (the quiz will have 7)".
+
+**The real import** reads the text again (it may have changed since the check). If there's any problem, nothing is added and the answer is 400 `{ "error": "Nothing was added. Fix the problems and check again.", "code": "QUIZ_IMPORT_PROBLEMS", "problems": [<as above>] }`. The text is read before the lesson is looked up, so pasting text with problems for a lesson that doesn't exist gives this 400, not 404. Otherwise every question goes in at the end, in the pasted order, in one transaction.
+
+**Existing routes that gained quiz counts:**
+- `GET /admin/lessons/:id`, each lesson in `GET /admin/topics/:id/lessons`, and each lesson in `GET /admin/subjects/:id/tree`: `question_count`.
+- `GET /admin/lessons/:id/impact`: `question_count` and `quiz_attempt_count`. `DELETE /admin/lessons/:id`: `deleted` gains `questions` and `quiz_attempts`.
+- `GET /admin/modules/:id/impact` and `GET /admin/topics/:id/impact`: `question_count`. Their `DELETE`: `deleted` gains `questions`.
+
+New codes: 409 `QUIZ_FULL`, 400 `QUIZ_IMPORT_PROBLEMS`.
