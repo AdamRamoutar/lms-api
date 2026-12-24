@@ -1,6 +1,6 @@
 # Carivo project notes (CLAUDE.md)
 
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 Carivo is a Caribbean exam-prep site (SEA, CSEC, CAPE). Students browse levels, subjects, sections, topics and lessons (video and notes). Parents will pay a subscription. Most students are minors, so safeguarding comes first.
 
@@ -60,7 +60,7 @@ Next: quizzes.
 3. Update `schema.sql` to match, and commit both together.
 4. On Neon: make a backup branch from main, then paste the migration into the SQL Editor on the main branch and run it. Check with a query on `information_schema.columns`.
 
-Migrations so far: 001 Bunny ID (expand), 002 drop the old video link (contract), 003 progress tables (expand), 004 video length required (contract).
+Migrations so far: 001 Bunny ID (expand), 002 drop the old video link (contract), 003 progress tables (expand), 004 video length required (contract), 005 quiz tables (expand).
 
 ## Stack and addresses
 
@@ -80,8 +80,12 @@ Migrations so far: 001 Bunny ID (expand), 002 drop the old video link (contract)
 - `lesson_progress`: primary key `(user_id, subtopic_id)`, `completed_at`. Written only by the server, once every part of the lesson is done. Old manual completions are kept.
 - `video_progress`: primary key `(user_id, video_id)`, `watched` (an `int4multirange` of the seconds played, merged by the database), `last_report_at`, `completed_at`.
 - `notes_progress`: primary key `(user_id, subtopic_id)`, `opened_at` (server time), `completed_at`.
-- Unique positions: modules per subject, topics per module, lessons per topic, videos per lesson.
-- `ON DELETE CASCADE` all the way down, so deleting a lesson removes its videos and every student's progress on it. Deleting a user removes all their progress.
+- `quiz_questions`: one lesson's questions, `subtopic_id`, position, `kind` (`choice` or `short`), `prompt` (not empty), `explanation` (default empty), `accepted_answers` (text array: required for `short`, empty for `choice`), `updated_at`.
+- `quiz_options`: the options of a `choice` question, `question_id`, position, `text` (not empty), `is_correct`. At most one right option per question (a partial unique index). "Exactly one" and "only for choice questions" span rows, so the API checks them.
+- `quiz_attempts`: `user_id`, `subtopic_id`, `question_ids` (the shuffled order, an integer array), `started_at`, `finished_at`, `score` (the number right, set only when finished; the percentage is `score` / `cardinality(question_ids)`). At most one unfinished attempt per student per lesson.
+- `quiz_attempt_answers`: primary key `(attempt_id, question_id)`, `is_correct`, `answered_at`. On purpose, nothing the student typed or chose is stored.
+- Unique positions: modules per subject, topics per module, lessons per topic, videos per lesson, questions per lesson, options per question.
+- `ON DELETE CASCADE` all the way down, so deleting a lesson removes its videos, quiz questions and every student's progress and attempts on it. Deleting a user removes all their progress and attempts. Deleting a question removes its right/wrong marks, but past attempts keep their score.
 - A published lesson must have notes, a video, or both. The API enforces this (`findPublishProblems`), and the database cannot, because it spans two tables.
 - Wording: the table `modules` shows as "Section" for SEA and CSEC and "Module" for CAPE (`moduleLabel` in `level-details.js`). Each CAPE unit is its own subject row.
 
