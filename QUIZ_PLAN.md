@@ -83,6 +83,9 @@ A `quiz` entry in `SECTIONS` in `content.js`, with the flow from the mockups: qu
 ### 7f. Course page
 The best quiz score on each lesson row ("Quiz 80%") and on the quiz tab in the study page's panel.
 
+### Later: small follow-ups
+- **API: `quiz_attempt_count` on the section and topic impact routes** (`GET /admin/modules/:id/impact` and `GET /admin/topics/:id/impact`). Deleting a section or topic also deletes students' quiz attempts (CASCADE), but the delete dialog can only say how many questions go, because these routes don't count attempts yet. The lesson impact route already sends it. Once added, `describeLosses` in `admin-content.js` lists it for sections and topics too.
+
 ## Routes
 
 (Filled in after each API step, with the exact request and answer shapes.)
