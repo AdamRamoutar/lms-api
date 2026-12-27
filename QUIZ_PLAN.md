@@ -80,6 +80,13 @@ Notes for 7c, from reviewing 7b:
 ### 7e. The study page's quiz section
 A `quiz` entry in `SECTIONS` in `content.js`, with the flow from the mockups: question N of M with a progress bar, options as buttons (or a box for short answers), Check, the result with the right answer and the explanation, Next, and the end screen with Try again. Keyboard and screen reader friendly (`role="status"` for results). Logged-out visitors on free lessons get the try mode and the login note.
 
+Notes for 7e, from 7d:
+- **Update the editor's short answer hint and the import help.** The hint says "You can use $maths$", but accepted answers are compared with what a student types, so the server now refuses maths in them. Both should say: write accepted answers the way a student would type them (for example `1/2`, not `$\frac{1}{2}$`). The question, the options and the explanation can still use maths.
+- **The help should also say what marking ignores:** capitals, extra spaces, spaces around + − × ÷ = /, a $ in front of a number, and the number's form (0.5, .5 and 1/2 match). Also what it doesn't ignore: `5cm` and `5 cm` are different, and `0.333` doesn't match `1/3`. If either should count, add it as another accepted answer.
+- **Call Finish right after the last answer.** An attempt only gets a score when it's finished.
+- **Start over** (`{ "restart": true }`) needs a warning first ("Start over? Your answers so far won't count").
+- **How the page reacts to each code:** `QUIZ_QUESTION_CHANGED`: redraw the question from `question` and let the student answer again. `QUIZ_QUESTION_REMOVED`: skip to the next question. `QUIZ_ALREADY_ANSWERED`: show `result` as if just answered. `QUIZ_ATTEMPT_EXPIRED`, `QUIZ_ATTEMPT_FINISHED` and `QUIZ_ATTEMPT_NOT_FOUND`: back to the quiz start screen. A 401: the login link, as for the lesson.
+
 ### 7f. Course page
 The best quiz score on each lesson row ("Quiz 80%") and on the quiz tab in the study page's panel.
 
@@ -121,7 +128,7 @@ A `short` question has `"options": []` and its answers in `accepted_answers`, fo
 - `prompt`: text, trimmed, 1 to 2000 characters.
 - `explanation`: optional. Not sent, `null` and blank all mean none. Up to 2000 characters, trimmed.
 - `choice`: 2 to 6 `options`, each with `text` (1 to 500 characters, trimmed, none the same, ignoring case) and `is_correct` (must be `true` or `false`), exactly one `true`. `accepted_answers` must be left out, `null` or `[]`.
-- `short`: 1 to 10 `accepted_answers`, each text of 1 to 100 characters, trimmed. Repeats (ignoring case) are dropped quietly. `options` must be left out, `null` or `[]`.
+- `short`: 1 to 10 `accepted_answers`, each text of 1 to 100 characters, trimmed. Repeats (ignoring case) are dropped quietly. `options` must be left out, `null` or `[]`. No maths (added in 7d): an answer that `formatNotes` would draw as maths is refused with "Write accepted answers the way a student would type them, for example 1/2 instead of $\frac{1}{2}$." The import reports it as "Question 3: Write accepted answers…". Money like `$5` isn't maths, so it's allowed.
 - Breaking any rule gives 400 `{ "error": "<the first problem, in plain words>" }`.
 
 | Route | Body | Success | Refusals |
@@ -163,3 +170,98 @@ Adding, editing, deleting and importing set the lesson's `updated_at`. Moving do
 - `GET /admin/modules/:id/impact` and `GET /admin/topics/:id/impact`: `question_count`. Their `DELETE`: `deleted` gains `questions`.
 
 New codes: 409 `QUIZ_FULL`, 400 `QUIZ_IMPORT_PROBLEMS`.
+
+### Student (7d)
+
+The right answers never reach the browser before the student answers. Questions are sent without `is_correct`, `accepted_answers`, `explanation` or `position`. The right answer and the explanation come back only in the answer to a question that has just been answered (or was answered earlier in the same attempt). Only right or wrong is stored, never what was typed or chosen.
+
+**Who may use them** (the same rules as the lesson's content):
+
+| The lesson is... | No token | A bad or expired token | A good token |
+|---|---|---|---|
+| missing or a draft | 404 `Lesson not found.` | 404 | 404 (admins too) |
+| live and free | try mode: marked, nothing saved | 401 `TOKEN_EXPIRED` / `INVALID_TOKEN` | saved mode |
+| live, not free | 401 `NO_TOKEN` | 401 | saved mode |
+
+A bad token is refused even on a free lesson, so a student whose login expired doesn't drop into try mode without noticing. Ids that aren't positive whole numbers give 400 `Invalid lesson id.`, `Invalid attempt id.` or `Invalid subject id.`. Anything unexpected gives 500.
+
+**A question, as a student sees it.** Options come in this attempt's order: the same every time the attempt is loaded, different for each attempt, and random each time in try mode. A `short` question has `"options": []`.
+```json
+{ "id": 7, "kind": "choice", "prompt": "...", "options": [{ "id": 22, "text": "..." }, { "id": 20, "text": "..." }] }
+```
+
+**The reveal**, sent once a question has been answered:
+```json
+{ "is_correct": false, "correct_option_id": 20, "accepted_answers": [], "explanation": "..." }
+```
+For a `short` question, `correct_option_id` is `null` and `accepted_answers` lists them. `explanation` is `""` when there isn't one.
+
+**A score:** `{ "score": 8, "question_count": 10, "percent": 80, "finished_at": "..." }`. `percent` is rounded to a whole number. The best attempt has the highest share right, and for a tie the earliest.
+
+**The answer body** (routes `answers` and `check`): `{ "question_id": 7, "option_id": 22 }` or `{ "question_id": 9, "answer": "1/2" }`. Both ids must be JSON numbers. Exactly one of `option_id` or `answer` must be sent. `answer` is text, 1 to 200 characters after trimming. Otherwise 400, with one of: `question_id must be the id of a question in this quiz.`, `Send option_id for a multiple choice question, or answer for a short answer question.`, `option_id must be the id of one of the question's options.`, `Type an answer.`, `An answer can be up to 200 characters.`
+
+| Route | Login | Success | Refusals |
+|---|---|---|---|
+| `GET /subtopics/:id/quiz` | optional | 200 `{ mode, question_count, attempt_count, best, open_attempt }` (below) | 401, 404 as in the table |
+| `POST /subtopics/:id/quiz/start` | optional | 200 `{ mode, resumed, attempt, questions }` (below) | 401, 404. 409 `QUIZ_EMPTY` |
+| `POST /quiz-attempts/:id/answers` | needed | 201 `{ question_id, ...the reveal, answered_count, question_count }` | 400 the body. 404 `QUIZ_ATTEMPT_NOT_FOUND`, `Lesson not found.` 409 `QUIZ_ATTEMPT_FINISHED`, `QUIZ_ATTEMPT_EXPIRED`, `QUIZ_QUESTION_REMOVED`, `QUIZ_ALREADY_ANSWERED` (with `result`, the reveal), `QUIZ_QUESTION_CHANGED` (with `question`). 400 `QUIZ_QUESTION_NOT_IN_ATTEMPT` |
+| `POST /quiz-attempts/:id/finish` | needed | 200 (below) | 404 `QUIZ_ATTEMPT_NOT_FOUND`, `Lesson not found.` 409 `QUIZ_NOT_ALL_ANSWERED` (with `unanswered_count`), `QUIZ_EMPTY` |
+| `POST /subtopics/:id/quiz/check` | optional | 200 `{ question_id, ...the reveal }`. Saves nothing | 400 the body. 401, 404 as in the table. 409 `QUIZ_ATTEMPT_NEEDED` (logged in on a lesson that isn't free). 404 `Question not found.` (not in this lesson). 409 `QUIZ_QUESTION_CHANGED` |
+| `GET /subjects/:id/quiz-scores` | needed | 200, a list (below) | 401 |
+
+**`GET /subtopics/:id/quiz`**, for the screen before Start. It only reads.
+```json
+{ "mode": "saved", "question_count": 10, "attempt_count": 3,
+  "best": { "score": 8, "question_count": 10, "percent": 80, "finished_at": "..." },
+  "open_attempt": { "id": 41, "started_at": "...", "answered_count": 4, "question_count": 10 } }
+```
+`attempt_count` counts finished attempts. `best` and `open_attempt` are `null` when there isn't one. An open attempt over 7 days old is shown as `null`. In try mode: `"mode": "try"`, `attempt_count: 0`, `best: null`, `open_attempt: null`. A lesson with no questions gives `question_count: 0`, not an error.
+
+**`POST /subtopics/:id/quiz/start`**, body `{}` or `{ "restart": true }`:
+```json
+{ "mode": "saved", "resumed": true,
+  "attempt": { "id": 41, "started_at": "...", "question_count": 3, "answered_count": 1 },
+  "questions": [ { "id": 7, "kind": "choice", "prompt": "...", "options": [...], "result": { ...the reveal } },
+                 { "id": 9, "kind": "short", "prompt": "...", "options": [], "result": null } ] }
+```
+- One open attempt per student per lesson. Start resumes it (`resumed: true`), so a second tab gets the same attempt. Otherwise a new one starts, with the question order shuffled.
+- `result` is filled only for questions already answered in this attempt. What was chosen isn't stored, so a resumed question shows right or wrong and the right answer.
+- An open attempt over 7 days old, or any open attempt when `restart` is true, is closed first: finished (and scored) if every question was answered, otherwise deleted.
+- Questions deleted since the attempt began are dropped from it. Questions added since then join the next attempt.
+- Try mode: `"mode": "try"`, `"attempt": null`, every `result` `null`, and nothing is saved.
+
+**`POST /quiz-attempts/:id/finish`:**
+```json
+{ "attempt_id": 41, "score": 2, "question_count": 3, "percent": 67, "already_finished": false,
+  "best": { "score": 3, "question_count": 3, "percent": 100, "finished_at": "..." }, "is_new_best": false,
+  "review": [ { "question_id": 9, "prompt": "...", "correct_option_id": null, "accepted_answers": ["0.5", "1/2"], "explanation": "..." } ] }
+```
+- Every question still in the attempt must be answered first. Questions deleted during the attempt are dropped and don't count against the score.
+- Allowed after 7 days, because it only seals answers already given.
+- Finishing twice gives 200 with the same result and `already_finished: true`.
+- `review` lists the questions answered wrong, in attempt order. `is_new_best` is true when this attempt is now the best.
+
+**`GET /subjects/:id/quiz-scores`:** the best finished attempt on each live lesson of the subject. Lessons without one aren't listed.
+```json
+[ { "subtopic_id": 12, "topic_id": 3, "score": 8, "question_count": 10, "percent": 80, "finished_at": "...", "attempt_count": 3 } ]
+```
+
+**Marking a short answer.** Both sides are tidied the same way:
+1. `−` and `–` become `-`.
+2. A `$` directly before a number is dropped.
+3. The text is trimmed and lowercased.
+4. Runs of spaces become one space.
+5. Spaces around `+ - × ÷ = /` are removed.
+
+Then, if both sides are numbers, they're compared as exact fractions. Otherwise the tidied text must match exactly. The numbers read (with an optional `+` or `-` in front):
+- whole numbers: `4`, `007`
+- decimals with a digit after the point: `0.5`, `.5`
+- thousands in proper groups of three: `1,000`, `12,345.5`
+- fractions: `1/2`, `6/4`
+- mixed numbers with a fraction under 1: `1 1/2`
+
+Not numbers: `5.`, `50%`, `5 cm`, `1e3`, `½`, `0,5`, `1,00`. `0.333` doesn't match `1/3`.
+
+**`GET /subtopics/:id/context`** gained `question_count` and `has_quiz` (`question_count > 0`).
+
+New codes: 400 `QUIZ_QUESTION_NOT_IN_ATTEMPT`. 404 `QUIZ_ATTEMPT_NOT_FOUND`. 409 `QUIZ_EMPTY`, `QUIZ_ATTEMPT_FINISHED`, `QUIZ_ATTEMPT_EXPIRED`, `QUIZ_QUESTION_REMOVED`, `QUIZ_QUESTION_CHANGED`, `QUIZ_ALREADY_ANSWERED`, `QUIZ_NOT_ALL_ANSWERED`, `QUIZ_ATTEMPT_NEEDED`.
