@@ -1,4 +1,6 @@
 require('dotenv').config();
+// Node's own module (nothing to install). Quizzes use it for fair shuffling and for a steady option order per attempt.
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcrypt');
@@ -42,6 +44,8 @@ const QUIZ_MAX_OPTIONS = 6;               // A) to F)
 const QUIZ_MAX_ACCEPTED_ANSWERS = 10;
 const QUIZ_MAX_QUESTIONS = 100;           // per lesson: every attempt shows every question
 const QUIZ_IMPORT_MAX_LENGTH = 50000;     // stays under Express's 100 kB limit for a JSON body
+const QUIZ_TYPED_ANSWER_MAX_LENGTH = 200; // what a student types: room for extra spaces around a 100-character answer
+const QUIZ_ATTEMPT_MAX_AGE_DAYS = 7;      // an attempt left open longer can't be answered, and the next Start tidies it
 
 // The columns every question answer uses, written once so the routes can't drift apart.
 const QUESTION_COLUMNS = 'id, position, kind, prompt, explanation, accepted_answers, updated_at';
@@ -506,6 +510,73 @@ function cleanOptions(value) {
     return { ok: true, value: options };
 }
 
+// The same rule as findMathsEnd in the frontend's js/shared/notes-format.js, so the server and the page agree on what
+// is maths. Where an inline formula that opens at `start` closes, or -1. The opening $ must be followed by a non-space,
+// and the closing $ must follow a non-space and not be followed by a digit, so "$5 and $10" is money, not maths.
+function findMathsEnd(text, start) {
+    const isSpace = (character) => character === undefined || /\s/.test(character);
+
+    if (isSpace(text[start + 1]) || text[start + 1] === '$') {
+        return -1;
+    }
+
+    for (let index = start + 1; index < text.length; index += 1) {
+        if (text[index] === '\\') {
+            index += 1;
+            continue;
+        }
+
+        if (text[index] === '$') {
+            const isValidEnd = !isSpace(text[index - 1]) && !/\d/.test(text[index + 1] ?? '');
+            return isValidEnd ? index : -1;
+        }
+    }
+
+    return -1;
+}
+
+// Whether formatNotes would draw any of this text as maths: a $$ block (on one line, or with $$ on the lines before
+// and after), or an inline $...$. Escaped characters (\$ \* \\) are plain, as in the notes.
+function containsMaths(text) {
+    const lines = text.replace(/\r\n?/g, '\n').split('\n');
+    const trimmedLines = lines.map((line) => line.trim());
+
+    for (const [lineIndex, trimmed] of trimmedLines.entries()) {
+        if (trimmed.startsWith('$$')) {
+            // $$ x $$ on one line.
+            if (trimmed.length > 4 && trimmed.endsWith('$$') && trimmed.slice(2, -2).trim() !== '') {
+                return true;
+            }
+
+            // $$ on one line, closed by a later line ending in $$, with something in between.
+            const closingIndex = trimmedLines.findIndex((line, index) => index > lineIndex && line.endsWith('$$'));
+
+            if (closingIndex !== -1) {
+                const tex = [trimmed.slice(2), ...trimmedLines.slice(lineIndex + 1, closingIndex), trimmedLines[closingIndex].slice(0, -2)];
+
+                if (tex.join('\n').trim() !== '') {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for (const line of lines) {
+        for (let index = 0; index < line.length; index += 1) {
+            if (line[index] === '\\' && ['$', '*', '\\'].includes(line[index + 1])) {
+                index += 1;
+                continue;
+            }
+
+            if (line[index] === '$' && findMathsEnd(line, index) !== -1) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 // The accepted answers of a short answer question: 1 to 10, each with text. Repeats are dropped quietly,
 // because "0.5" twice is a slip, not a problem worth stopping the save for.
 // Returns { ok: true, value } or { ok: false, error }.
@@ -526,6 +597,15 @@ function cleanAcceptedAnswers(value) {
 
         if (answer === null) {
             return { ok: false, error: `Every accepted answer needs text, up to ${QUIZ_ANSWER_MAX_LENGTH} characters.` };
+        }
+
+        // Accepted answers are compared with what a student types, and nobody can type a drawn formula,
+        // so an answer written as maths could never be marked right. Money like $5 isn't maths, so it's allowed.
+        if (containsMaths(answer)) {
+            return {
+                ok: false,
+                error: 'Write accepted answers the way a student would type them, for example 1/2 instead of $\\frac{1}{2}$.'
+            };
         }
 
         const answerKey = answer.toLowerCase();
@@ -1124,6 +1204,9 @@ app.get('/subtopics/:id/context', async (req, res) => {
                     EXISTS (SELECT 1 FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS has_video,
                     (SELECT COUNT(*)::int FROM lesson_videos AS lv WHERE lv.subtopic_id = st.id) AS video_count,
                     (st.note_content IS NOT NULL) AS has_notes,
+                    -- How many quiz questions the lesson has, so the study page knows whether to show a Quiz section.
+                    -- A count gives no answers away, so it's as public as the video count.
+                    (SELECT COUNT(*)::int FROM quiz_questions AS qq WHERE qq.subtopic_id = st.id) AS question_count,
                     t.id AS topic_id,
                     t.title AS topic_title,
                     s.id AS subject_id,
@@ -1142,7 +1225,10 @@ app.get('/subtopics/:id/context', async (req, res) => {
             return res.status(404).json({ error: 'Lesson not found.' });
         }
 
-        res.json(result.rows[0]);
+        const lesson = result.rows[0];
+
+        // has_quiz is worked out from the count, so the two can never disagree.
+        res.json({ ...lesson, has_quiz: lesson.question_count > 0 });
     }
     catch (err) {
         console.error(err);
@@ -1709,6 +1795,799 @@ app.get('/subtopics/:id/progress', authenticateToken, async (req, res) => {
     }
     catch (err) {
         handleProgressError(res, err);
+    }
+});
+
+// ---------- Quizzes (students) ----------
+//
+// The rule that matters most: the right answers never reach a student's browser before they answer. Questions are
+// sent through formatStudentQuestion, which copies only the fields it names. The right answer and the explanation
+// are sent through buildReveal, and only for a question that has just been answered (or was answered earlier in the
+// same attempt). Only right or wrong is stored, never what was typed or chosen.
+//
+// Two modes: "saved" for a logged-in student (an attempt is stored and counts towards the best score), and "try" for
+// a logged-out visitor on a free lesson (answers are marked, nothing is saved).
+
+// The columns every attempt is read with. is_expired is worked out by the database, so its clock is the only one used.
+// The number of days is our own constant, never something from a request, so it's safe to put in the query text.
+const ATTEMPT_COLUMNS = `id, subtopic_id, question_ids, started_at, finished_at, score,
+    (started_at < NOW() - make_interval(days => ${QUIZ_ATTEMPT_MAX_AGE_DAYS})) AS is_expired`;
+
+// What "best" means, written once for the lesson's best score and the subject's scores: the highest share right,
+// and for a tie the earliest. Both queries call the attempts table qa.
+const BEST_ATTEMPT_ORDER = 'qa.score::numeric / cardinality(qa.question_ids) DESC, qa.finished_at';
+
+// Every quiz refusal has the same shape as the others in this file: a message the page can show, and a code it reacts to.
+function quizRefusal(status, code, error, extra = {}) {
+    return new Refusal(status, { error, code, ...extra });
+}
+
+function quizEmptyRefusal() {
+    return quizRefusal(409, 'QUIZ_EMPTY', 'This lesson has no quiz questions yet.');
+}
+
+// A copy of the list in a fair random order (the Fisher-Yates shuffle): walk from the end, swapping each item with a
+// random one at or before it. crypto.randomInt gives every order the same chance, which sort(() => Math.random() - 0.5)
+// doesn't.
+function shuffle(list) {
+    const shuffled = [...list];
+
+    for (let index = shuffled.length - 1; index > 0; index -= 1) {
+        const swapWith = crypto.randomInt(index + 1);
+        [shuffled[index], shuffled[swapWith]] = [shuffled[swapWith], shuffled[index]];
+    }
+
+    return shuffled;
+}
+
+// The options in this attempt's order: sorted by a hash of the attempt id and the option id. So the order is the
+// same every time the attempt is loaded (a refresh doesn't reshuffle), different for each attempt, and needs no column.
+function orderOptionsForAttempt(options, attemptId) {
+    const sortKey = (option) => crypto.createHash('sha256').update(`${attemptId}:${option.id}`).digest('hex');
+
+    return options
+        .map((option) => ({ option, key: sortKey(option) }))
+        .sort((first, second) => first.key.localeCompare(second.key))
+        .map(({ option }) => option);
+}
+
+// A question as a student sees it before answering. Only the fields named here are copied (never ...question),
+// so a column added later can't leak by accident. No is_correct, no accepted_answers, no explanation, no position.
+// attemptId is null in try mode, where the options are simply shuffled.
+function formatStudentQuestion(question, attemptId) {
+    const options = attemptId === null ? shuffle(question.options) : orderOptionsForAttempt(question.options, attemptId);
+
+    return {
+        id: question.id,
+        kind: question.kind,
+        prompt: question.prompt,
+        options: options.map((option) => ({ id: option.id, text: option.text }))
+    };
+}
+
+// What a student is told once a question has been answered: right or wrong, the right answer and the explanation.
+function buildReveal(question, isCorrect) {
+    const rightOption = question.options.find((option) => option.is_correct);
+
+    return {
+        is_correct: isCorrect,
+        correct_option_id: question.kind === 'choice' ? (rightOption?.id ?? null) : null,
+        accepted_answers: question.kind === 'short' ? question.accepted_answers : [],
+        explanation: question.explanation
+    };
+}
+
+function toPercent(score, questionCount) {
+    return Math.round((100 * score) / questionCount);
+}
+
+// A finished attempt's score in the shape every answer uses.
+function formatScore(row) {
+    return {
+        score: row.score,
+        question_count: row.question_count,
+        percent: toPercent(row.score, row.question_count),
+        finished_at: row.finished_at
+    };
+}
+
+// ----- Marking short answers -----
+
+// Tidies an answer so small differences don't matter. Both the typed answer and each accepted answer go through it.
+function normaliseAnswerText(text) {
+    return text
+        // The maths minus sign and the en dash (Word and phones type them) become a plain minus.
+        .replace(/[−–]/g, '-')
+        // A $ directly in front of a number is dropped, so $5, 5 and $5.00 all match.
+        .replace(/\$(?=\.?\d)/g, '')
+        .trim()
+        .toLowerCase()
+        // Any run of spaces, tabs or new lines becomes one space.
+        .replace(/\s+/g, ' ')
+        // No spaces around + - × ÷ = /, so "2x + 3" matches "2x+3" and "1 / 2" matches "1/2".
+        .replace(/ ?([+\-×÷=/]) ?/g, '$1');
+}
+
+// A whole number or decimal, with an optional sign, and commas only in proper groups of three: 4, -4, 0.5, .5, 1,000.
+// There must be at least one digit after a point, so "5." isn't a number.
+const PLAIN_NUMBER_PATTERN = /^([+-]?)(\d+|\d{1,3}(?:,\d{3})+)?(?:\.(\d+))?$/;
+
+// A fraction (1/2, -3/4) or a mixed number (1 1/2, -2 3/4).
+const FRACTION_PATTERN = /^([+-]?)(?:(\d+) )?(\d+)\/(\d+)$/;
+
+// Reads a tidied answer as an exact fraction { numerator, denominator } of BigInts, or null if it isn't a number.
+// Exact fractions, not JavaScript numbers, so 0.1 + 0.2 style rounding mistakes can't make a right answer wrong.
+function parseAnswerNumber(text) {
+    const fraction = text.match(FRACTION_PATTERN);
+
+    if (fraction) {
+        const [, sign, whole, top, bottom] = fraction;
+        const numerator = BigInt(top);
+        const denominator = BigInt(bottom);
+
+        // In a mixed number the fraction must be less than 1: "1 3/2" is more likely a slip than a number.
+        if (denominator === 0n || (whole !== undefined && numerator >= denominator)) {
+            return null;
+        }
+
+        const total = (whole === undefined ? 0n : BigInt(whole) * denominator) + numerator;
+
+        return { numerator: sign === '-' ? -total : total, denominator };
+    }
+
+    const plain = text.match(PLAIN_NUMBER_PATTERN);
+
+    // The pattern also matches "" and "+", which have no digits at all.
+    if (!plain || (plain[2] === undefined && plain[3] === undefined)) {
+        return null;
+    }
+
+    const [, sign, wholePart = '0', decimals = ''] = plain;
+    const value = BigInt(wholePart.replace(/,/g, '') + decimals);
+
+    return { numerator: sign === '-' ? -value : value, denominator: 10n ** BigInt(decimals.length) };
+}
+
+// Right if any accepted answer matches: as numbers when both sides are numbers (so 0.5, .5 and 1/2 match),
+// otherwise as tidied text.
+function isShortAnswerRight(typed, acceptedAnswers) {
+    const typedText = normaliseAnswerText(typed);
+    const typedNumber = parseAnswerNumber(typedText);
+
+    return acceptedAnswers.some((accepted) => {
+        const acceptedText = normaliseAnswerText(accepted);
+        const acceptedNumber = parseAnswerNumber(acceptedText);
+
+        if (typedNumber && acceptedNumber) {
+            // a/b = c/d exactly when a × d = c × b.
+            return typedNumber.numerator * acceptedNumber.denominator === acceptedNumber.numerator * typedNumber.denominator;
+        }
+
+        return typedText === acceptedText;
+    });
+}
+
+// ----- Reading and marking an answer -----
+
+function isPositiveWholeNumber(value) {
+    return Number.isInteger(value) && value >= 1;
+}
+
+// The body of an answer: { question_id, option_id } or { question_id, answer }.
+// Returns { ok: true, value: { questionId, optionId } or { questionId, typed } } or { ok: false, error }.
+// Whether it fits the question's kind is checked by markAnswer, once the question has been read.
+function readStudentAnswer(body) {
+    if (!isPositiveWholeNumber(body.question_id)) {
+        return { ok: false, error: 'question_id must be the id of a question in this quiz.' };
+    }
+
+    const hasOption = body.option_id !== undefined;
+    const hasTyped = body.answer !== undefined;
+
+    if (hasOption === hasTyped) {
+        return { ok: false, error: 'Send option_id for a multiple choice question, or answer for a short answer question.' };
+    }
+
+    if (hasOption) {
+        if (!isPositiveWholeNumber(body.option_id)) {
+            return { ok: false, error: 'option_id must be the id of one of the question\'s options.' };
+        }
+
+        return { ok: true, value: { questionId: body.question_id, optionId: body.option_id } };
+    }
+
+    if (typeof body.answer !== 'string' || body.answer.trim() === '') {
+        return { ok: false, error: 'Type an answer.' };
+    }
+
+    if (body.answer.trim().length > QUIZ_TYPED_ANSWER_MAX_LENGTH) {
+        return { ok: false, error: `An answer can be up to ${QUIZ_TYPED_ANSWER_MAX_LENGTH} characters.` };
+    }
+
+    return { ok: true, value: { questionId: body.question_id, typed: body.answer } };
+}
+
+// Marks an answer against the question as it is now. Returns true or false. If the answer doesn't fit the question
+// (an option id it no longer has, because an edit rebuilds the options, or the kind changed), the student is sent
+// the question as it is now, without answers, so the page can show it again.
+function markAnswer(question, answer, attemptId) {
+    if (question.kind === 'choice' && answer.optionId !== undefined) {
+        const option = question.options.find((candidate) => candidate.id === answer.optionId);
+
+        if (option) {
+            return option.is_correct;
+        }
+    }
+
+    if (question.kind === 'short' && answer.typed !== undefined) {
+        return isShortAnswerRight(answer.typed, question.accepted_answers);
+    }
+
+    throw quizRefusal(409, 'QUIZ_QUESTION_CHANGED', 'This question was changed by the teacher. Here it is as it is now.', {
+        question: formatStudentQuestion(question, attemptId)
+    });
+}
+
+// ----- Loading -----
+
+// The access rules for a lesson's quiz: the same as for the lesson's content. Drafts don't exist for students,
+// free lessons are open (try mode when logged out), and the rest need a login.
+// A token that was sent but doesn't work is refused even on a free lesson: otherwise a student whose login just
+// expired would drop into try mode and lose their attempt without noticing.
+// Returns { isFree, mode: 'saved' or 'try' }, or stops the request.
+async function loadQuizLesson(client, lessonId, req) {
+    const result = await client.query('SELECT is_free FROM subtopics WHERE id = $1 AND is_published', [lessonId]);
+
+    if (result.rowCount === 0) {
+        throw new Refusal(404, { error: 'Lesson not found.' });
+    }
+
+    if (!req.user && req.authError !== 'NO_TOKEN') {
+        throw new Refusal(401, { error: AUTH_MESSAGES[req.authError], code: req.authError });
+    }
+
+    const isFree = result.rows[0].is_free;
+
+    if (!isFree && !req.user) {
+        throw new Refusal(401, { error: AUTH_MESSAGES.NO_TOKEN, code: 'NO_TOKEN' });
+    }
+
+    return { isFree, mode: req.user ? 'saved' : 'try' };
+}
+
+// For the attempt routes, which already know the student is logged in: the lesson must still be live.
+async function requirePublishedLesson(client, lessonId) {
+    const result = await client.query('SELECT 1 FROM subtopics WHERE id = $1 AND is_published', [lessonId]);
+
+    if (result.rowCount === 0) {
+        throw new Refusal(404, { error: 'Lesson not found.' });
+    }
+}
+
+// The questions with these ids, with their options, in the order given. Ids of deleted questions are skipped.
+async function loadQuestionsInOrder(client, questionIds) {
+    const result = await client.query(
+        `SELECT ${QUESTION_COLUMNS} FROM quiz_questions WHERE id = ANY($1::int[])`,
+        [questionIds]
+    );
+    const questions = await attachOptions(client, result.rows);
+    const questionsById = new Map(questions.map((question) => [question.id, question]));
+
+    return questionIds.filter((id) => questionsById.has(id)).map((id) => questionsById.get(id));
+}
+
+// One question with its options, held with FOR SHARE until the transaction ends, so an admin can't edit or delete it
+// while it's being marked (their change waits a moment). Returns null if it has been deleted.
+async function loadQuestionForMarking(client, questionId) {
+    const result = await client.query(`SELECT ${QUESTION_COLUMNS} FROM quiz_questions WHERE id = $1 FOR SHARE`, [questionId]);
+    const [question] = await attachOptions(client, result.rows);
+
+    return question ?? null;
+}
+
+// Which questions of an attempt have been answered, and whether each was right: a Map of question id to true or false.
+async function loadAnswerMarks(client, attemptId) {
+    const result = await client.query(
+        'SELECT question_id, is_correct FROM quiz_attempt_answers WHERE attempt_id = $1',
+        [attemptId]
+    );
+
+    return new Map(result.rows.map((row) => [row.question_id, row.is_correct]));
+}
+
+// How far an attempt has got, counting only questions that still exist (the marks of deleted ones go with them).
+async function countAttemptProgress(client, attempt) {
+    const result = await client.query(
+        `SELECT (SELECT COUNT(*)::int FROM quiz_questions WHERE id = ANY($2::int[])) AS question_count,
+                (SELECT COUNT(*)::int FROM quiz_attempt_answers WHERE attempt_id = $1) AS answered_count`,
+        [attempt.id, attempt.question_ids]
+    );
+
+    return result.rows[0];
+}
+
+// The student's best finished attempt on a lesson, or null if they haven't finished one.
+async function loadBestScore(client, userId, lessonId) {
+    const result = await client.query(
+        `SELECT qa.id, qa.score, cardinality(qa.question_ids) AS question_count, qa.finished_at
+         FROM quiz_attempts AS qa
+         WHERE qa.user_id = $1 AND qa.subtopic_id = $2 AND qa.finished_at IS NOT NULL
+         ORDER BY ${BEST_ATTEMPT_ORDER}
+         LIMIT 1`,
+        [userId, lessonId]
+    );
+
+    return result.rows[0] ?? null;
+}
+
+// The student's open attempt on a lesson, locked until the transaction ends, or null.
+async function findOpenAttempt(client, userId, lessonId) {
+    const result = await client.query(
+        `SELECT ${ATTEMPT_COLUMNS} FROM quiz_attempts
+         WHERE user_id = $1 AND subtopic_id = $2 AND finished_at IS NULL
+         FOR UPDATE`,
+        [userId, lessonId]
+    );
+
+    return result.rows[0] ?? null;
+}
+
+// One of the student's attempts, locked until the transaction ends, so two tabs answering or finishing take turns.
+// Someone else's attempt is answered the same way as a missing one, so ids can't be probed.
+async function lockAttempt(client, attemptId, userId) {
+    const result = await client.query(
+        `SELECT ${ATTEMPT_COLUMNS} FROM quiz_attempts WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+        [attemptId, userId]
+    );
+
+    if (result.rowCount === 0) {
+        throw quizRefusal(404, 'QUIZ_ATTEMPT_NOT_FOUND', 'This quiz attempt was not found. Start the quiz again.');
+    }
+
+    return result.rows[0];
+}
+
+// ----- Changing attempts -----
+
+// Takes questions deleted since the attempt began out of its list, so they don't count against the score.
+// Returns the attempt as it is now, or null if no questions were left and the attempt was deleted.
+async function pruneDeletedQuestions(client, attempt) {
+    const result = await client.query('SELECT id FROM quiz_questions WHERE id = ANY($1::int[])', [attempt.question_ids]);
+    const remainingIds = new Set(result.rows.map((row) => row.id));
+    const keptIds = attempt.question_ids.filter((id) => remainingIds.has(id));
+
+    if (keptIds.length === attempt.question_ids.length) {
+        return attempt;
+    }
+
+    if (keptIds.length === 0) {
+        await client.query('DELETE FROM quiz_attempts WHERE id = $1', [attempt.id]);
+        return null;
+    }
+
+    await client.query('UPDATE quiz_attempts SET question_ids = $2 WHERE id = $1', [attempt.id, keptIds]);
+
+    return { ...attempt, question_ids: keptIds };
+}
+
+// Seals an attempt whose questions have all been answered. The score is the number right.
+async function finishAttempt(client, attempt, marks) {
+    const score = attempt.question_ids.filter((id) => marks.get(id) === true).length;
+    const result = await client.query(
+        'UPDATE quiz_attempts SET finished_at = NOW(), score = $2 WHERE id = $1 RETURNING finished_at',
+        [attempt.id, score]
+    );
+
+    return { ...attempt, score, finished_at: result.rows[0].finished_at };
+}
+
+// Closes an open attempt that is being left behind (too old, or the student chose Start over): finished if every
+// question was answered, so a complete attempt is never lost; otherwise deleted. An unfinished attempt has no score,
+// so deleting it removes nothing the student can see.
+async function closeOpenAttempt(client, attempt) {
+    const current = await pruneDeletedQuestions(client, attempt);
+
+    if (current === null) {
+        return;
+    }
+
+    const marks = await loadAnswerMarks(client, current.id);
+
+    if (current.question_ids.every((id) => marks.has(id))) {
+        await finishAttempt(client, current, marks);
+    }
+    else {
+        await client.query('DELETE FROM quiz_attempts WHERE id = $1', [current.id]);
+    }
+}
+
+// An attempt as Start sends it: the questions in its order, with the result filled in for those already answered.
+async function buildAttemptView(client, attempt, resumed) {
+    const questions = await loadQuestionsInOrder(client, attempt.question_ids);
+    const marks = await loadAnswerMarks(client, attempt.id);
+
+    return {
+        mode: 'saved',
+        resumed,
+        attempt: {
+            id: attempt.id,
+            started_at: attempt.started_at,
+            question_count: questions.length,
+            answered_count: questions.filter((question) => marks.has(question.id)).length
+        },
+        questions: questions.map((question) => ({
+            ...formatStudentQuestion(question, attempt.id),
+            result: marks.has(question.id) ? buildReveal(question, marks.get(question.id)) : null
+        }))
+    };
+}
+
+// Start for a logged-in student: resume the open attempt, or begin a new one. One open attempt per lesson,
+// so a second tab gets the same attempt.
+async function startSavedAttempt(client, userId, lessonId, restart) {
+    let attempt = await findOpenAttempt(client, userId, lessonId);
+
+    if (attempt && (attempt.is_expired || restart)) {
+        await closeOpenAttempt(client, attempt);
+        attempt = null;
+    }
+
+    if (attempt) {
+        attempt = await pruneDeletedQuestions(client, attempt);
+    }
+
+    if (attempt) {
+        return buildAttemptView(client, attempt, true);
+    }
+
+    const found = await client.query('SELECT id FROM quiz_questions WHERE subtopic_id = $1', [lessonId]);
+
+    if (found.rowCount === 0) {
+        throw quizEmptyRefusal();
+    }
+
+    // If another tab is starting at the same moment, the "one open attempt" index makes this insert wait for it and
+    // then do nothing, and both tabs read back the same attempt below.
+    await client.query(
+        `INSERT INTO quiz_attempts (user_id, subtopic_id, question_ids)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, subtopic_id) WHERE finished_at IS NULL DO NOTHING`,
+        [userId, lessonId, shuffle(found.rows.map((row) => row.id))]
+    );
+
+    return buildAttemptView(client, await findOpenAttempt(client, userId, lessonId), false);
+}
+
+// The answer to Finish, also sent again when a finished attempt is finished twice.
+async function buildFinishResult(client, attempt, userId, alreadyFinished) {
+    const questions = await loadQuestionsInOrder(client, attempt.question_ids);
+    const marks = await loadAnswerMarks(client, attempt.id);
+    const best = await loadBestScore(client, userId, attempt.subtopic_id);
+    const questionCount = attempt.question_ids.length;
+
+    return {
+        attempt_id: attempt.id,
+        score: attempt.score,
+        question_count: questionCount,
+        percent: toPercent(attempt.score, questionCount),
+        already_finished: alreadyFinished,
+        best: best === null ? null : formatScore(best),
+        is_new_best: best !== null && best.id === attempt.id,
+        // The questions to look at again: the ones answered wrong. They've been answered, so their answers may be shown.
+        review: questions
+            .filter((question) => marks.get(question.id) === false)
+            .map((question) => {
+                const reveal = buildReveal(question, false);
+
+                return {
+                    question_id: question.id,
+                    prompt: question.prompt,
+                    correct_option_id: reveal.correct_option_id,
+                    accepted_answers: reveal.accepted_answers,
+                    explanation: reveal.explanation
+                };
+            })
+    };
+}
+
+// ----- Routes -----
+
+// The lesson's quiz for this student, for the screen before Start: how many questions, the best score so far, and
+// any attempt still open. It only reads. The questions come from Start, because their order belongs to the attempt.
+app.get('/subtopics/:id/quiz', optionalAuth, async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    try {
+        const access = await loadQuizLesson(pool, lessonId, req);
+        const questionCount = await countQuestions(pool, lessonId);
+
+        if (access.mode === 'try') {
+            return res.json({ mode: 'try', question_count: questionCount, attempt_count: 0, best: null, open_attempt: null });
+        }
+
+        const userId = req.user.userId;
+        const best = await loadBestScore(pool, userId, lessonId);
+        const finished = await pool.query(
+            'SELECT COUNT(*)::int AS total FROM quiz_attempts WHERE user_id = $1 AND subtopic_id = $2 AND finished_at IS NOT NULL',
+            [userId, lessonId]
+        );
+
+        // An attempt that's too old to answer isn't offered. The next Start tidies it.
+        const open = await pool.query(
+            `SELECT ${ATTEMPT_COLUMNS} FROM quiz_attempts WHERE user_id = $1 AND subtopic_id = $2 AND finished_at IS NULL`,
+            [userId, lessonId]
+        );
+        const openAttempt = open.rows[0];
+        const openProgress = openAttempt && !openAttempt.is_expired ? await countAttemptProgress(pool, openAttempt) : null;
+
+        res.json({
+            mode: 'saved',
+            question_count: questionCount,
+            attempt_count: finished.rows[0].total,
+            best: best === null ? null : formatScore(best),
+            open_attempt: openProgress === null ? null : {
+                id: openAttempt.id,
+                started_at: openAttempt.started_at,
+                answered_count: openProgress.answered_count,
+                question_count: openProgress.question_count
+            }
+        });
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// Start (or resume) the quiz. Logged in: the open attempt, or a new one with the questions shuffled.
+// Body { "restart": true } closes the open attempt first (the page warns before sending it).
+// Logged out on a free lesson: the questions shuffled, and nothing is saved.
+app.post('/subtopics/:id/quiz/start', optionalAuth, async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    const restart = readBody(req).restart === true;
+
+    try {
+        const outcome = await withTransaction(async (client) => {
+            const access = await loadQuizLesson(client, lessonId, req);
+
+            if (access.mode === 'saved') {
+                return startSavedAttempt(client, req.user.userId, lessonId, restart);
+            }
+
+            // loadQuiz includes the answers, but they stay on the server: formatStudentQuestion removes them.
+            const questions = await loadQuiz(client, lessonId);
+
+            if (questions.length === 0) {
+                throw quizEmptyRefusal();
+            }
+
+            return {
+                mode: 'try',
+                resumed: false,
+                attempt: null,
+                questions: shuffle(questions).map((question) => ({ ...formatStudentQuestion(question, null), result: null }))
+            };
+        });
+
+        res.json(outcome);
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// Answers one question of an attempt. The server marks it, stores only right or wrong, and sends back the right
+// answer and the explanation.
+app.post('/quiz-attempts/:id/answers', authenticateToken, async (req, res) => {
+    const attemptId = parsePositiveInt(req.params.id);
+
+    if (attemptId === null) {
+        return res.status(400).json({ error: 'Invalid attempt id.' });
+    }
+
+    const answer = readStudentAnswer(readBody(req));
+
+    if (!answer.ok) {
+        return res.status(400).json({ error: answer.error });
+    }
+
+    const { questionId } = answer.value;
+
+    try {
+        const outcome = await withTransaction(async (client) => {
+            const attempt = await lockAttempt(client, attemptId, req.user.userId);
+            await requirePublishedLesson(client, attempt.subtopic_id);
+
+            if (attempt.finished_at !== null) {
+                throw quizRefusal(409, 'QUIZ_ATTEMPT_FINISHED', 'This attempt is already finished. Start the quiz again to have another go.');
+            }
+
+            if (attempt.is_expired) {
+                throw quizRefusal(409, 'QUIZ_ATTEMPT_EXPIRED', 'This attempt was left open too long. Start the quiz again.');
+            }
+
+            if (!attempt.question_ids.includes(questionId)) {
+                throw quizRefusal(400, 'QUIZ_QUESTION_NOT_IN_ATTEMPT', 'That question is not part of this attempt.');
+            }
+
+            const question = await loadQuestionForMarking(client, questionId);
+
+            if (question === null) {
+                throw quizRefusal(409, 'QUIZ_QUESTION_REMOVED', 'This question was removed by the teacher, so it won\'t count.');
+            }
+
+            const marks = await loadAnswerMarks(client, attempt.id);
+
+            // A second tab may have answered it already: send back what was stored, so that tab can just show it.
+            if (marks.has(questionId)) {
+                throw quizRefusal(409, 'QUIZ_ALREADY_ANSWERED', 'This question has already been answered in this attempt.', {
+                    result: buildReveal(question, marks.get(questionId))
+                });
+            }
+
+            const isCorrect = markAnswer(question, answer.value, attempt.id);
+
+            // Only right or wrong is stored, never what was typed or chosen.
+            await client.query(
+                'INSERT INTO quiz_attempt_answers (attempt_id, question_id, is_correct) VALUES ($1, $2, $3)',
+                [attempt.id, questionId, isCorrect]
+            );
+
+            const progress = await countAttemptProgress(client, attempt);
+
+            return {
+                question_id: questionId,
+                ...buildReveal(question, isCorrect),
+                answered_count: progress.answered_count,
+                question_count: progress.question_count
+            };
+        });
+
+        res.status(201).json(outcome);
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// Finishes an attempt once every question in it has been answered, and sends the score, the best score and the
+// questions to look at again. Finishing twice is harmless: the second time sends the same result.
+app.post('/quiz-attempts/:id/finish', authenticateToken, async (req, res) => {
+    const attemptId = parsePositiveInt(req.params.id);
+
+    if (attemptId === null) {
+        return res.status(400).json({ error: 'Invalid attempt id.' });
+    }
+
+    const userId = req.user.userId;
+
+    try {
+        const outcome = await withTransaction(async (client) => {
+            const attempt = await lockAttempt(client, attemptId, userId);
+            await requirePublishedLesson(client, attempt.subtopic_id);
+
+            if (attempt.finished_at !== null) {
+                return buildFinishResult(client, attempt, userId, true);
+            }
+
+            // Questions removed during the attempt don't count against the student.
+            // (If none are left, the refusal undoes the tidy-up too, and the next Start tidies the attempt instead.)
+            const current = await pruneDeletedQuestions(client, attempt);
+
+            if (current === null) {
+                throw quizRefusal(409, 'QUIZ_EMPTY', 'Every question in this attempt was removed. Start the quiz again.');
+            }
+
+            const marks = await loadAnswerMarks(client, current.id);
+            const unansweredCount = current.question_ids.filter((id) => !marks.has(id)).length;
+
+            // Allowed even after the 7 days: finishing only seals answers already given.
+            if (unansweredCount > 0) {
+                throw quizRefusal(409, 'QUIZ_NOT_ALL_ANSWERED', 'Answer every question before finishing.', {
+                    unanswered_count: unansweredCount
+                });
+            }
+
+            const finished = await finishAttempt(client, current, marks);
+
+            return buildFinishResult(client, finished, userId, false);
+        });
+
+        res.json(outcome);
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// Try mode: marks one answer on a free lesson and saves nothing. On other lessons, answers go through an attempt.
+app.post('/subtopics/:id/quiz/check', optionalAuth, async (req, res) => {
+    const lessonId = parsePositiveInt(req.params.id);
+
+    if (lessonId === null) {
+        return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+
+    const answer = readStudentAnswer(readBody(req));
+
+    if (!answer.ok) {
+        return res.status(400).json({ error: answer.error });
+    }
+
+    try {
+        const access = await loadQuizLesson(pool, lessonId, req);
+
+        if (!access.isFree) {
+            throw quizRefusal(409, 'QUIZ_ATTEMPT_NEEDED', 'Start the quiz to answer its questions.');
+        }
+
+        // Only a question of this lesson, so a free lesson can't be used to check another lesson's answers.
+        const found = await pool.query(
+            `SELECT ${QUESTION_COLUMNS} FROM quiz_questions WHERE id = $1 AND subtopic_id = $2`,
+            [answer.value.questionId, lessonId]
+        );
+        const [question] = await attachOptions(pool, found.rows);
+
+        if (!question) {
+            throw new Refusal(404, { error: 'Question not found.' });
+        }
+
+        const isCorrect = markAnswer(question, answer.value, null);
+
+        res.json({ question_id: question.id, ...buildReveal(question, isCorrect) });
+    }
+    catch (err) {
+        handleProgressError(res, err);
+    }
+});
+
+// The student's best quiz score on each live lesson of a subject, for the course page's lesson rows.
+// Only lessons with a finished attempt are listed.
+app.get('/subjects/:id/quiz-scores', authenticateToken, async (req, res) => {
+    const subjectId = parsePositiveInt(req.params.id);
+
+    if (subjectId === null) {
+        return res.status(400).json({ error: 'Invalid subject id.' });
+    }
+
+    try {
+        // DISTINCT ON keeps the first row of each lesson after sorting, so with the best first it keeps the best.
+        // The window count is worked out before that, so attempt_count still counts every finished attempt.
+        const result = await pool.query(
+            `SELECT DISTINCT ON (qa.subtopic_id)
+                    qa.subtopic_id,
+                    st.topic_id,
+                    qa.score,
+                    cardinality(qa.question_ids) AS question_count,
+                    qa.finished_at,
+                    (COUNT(*) OVER (PARTITION BY qa.subtopic_id))::int AS attempt_count
+             FROM quiz_attempts AS qa
+             JOIN subtopics AS st ON st.id = qa.subtopic_id
+             JOIN topics AS t ON t.id = st.topic_id
+             JOIN modules AS m ON m.id = t.module_id
+             WHERE qa.user_id = $1 AND m.subject_id = $2 AND st.is_published AND qa.finished_at IS NOT NULL
+             ORDER BY qa.subtopic_id, ${BEST_ATTEMPT_ORDER}`,
+            [req.user.userId, subjectId]
+        );
+
+        res.json(result.rows.map((row) => ({
+            subtopic_id: row.subtopic_id,
+            topic_id: row.topic_id,
+            ...formatScore(row),
+            attempt_count: row.attempt_count
+        })));
+    }
+    catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Internal server error' });
     }
 });
 
