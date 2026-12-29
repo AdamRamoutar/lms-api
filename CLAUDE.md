@@ -1,6 +1,6 @@
 # Carivo project notes (CLAUDE.md)
 
-Last updated: 2026-12-27
+Last updated: 2026-12-29
 
 Carivo is a Caribbean exam-prep site (SEA, CSEC, CAPE). Students browse levels, subjects, sections, topics and lessons (video and notes). Parents will pay a subscription. Most students are minors, so safeguarding comes first.
 
@@ -22,7 +22,7 @@ These rules come from how Adam works. They apply to every session.
 ## Current stage
 
 Finished: stage 6, maths and formatting in notes. Notes can have headings, lists, bold, italic and maths (drawn by KaTeX). The editor has a toolbar, a maths builder, smart paste from Word and Google Docs, a live preview, and a Hide panel button.
-Next: quizzes, step 7e (the study page's quiz section). Done so far: 7a tables, 7b admin API, 7c editor, 7d student API.
+Next: quizzes, step 7f (best quiz scores on the course page and the study page's panel). Done so far: 7a tables, 7b admin API, 7c editor, 7d student API, 7e the study page's quiz section.
 
 ## How to work with me (the AI)
 
@@ -105,14 +105,22 @@ Codes: 401 `NO_TOKEN`, `TOKEN_EXPIRED`, `INVALID_TOKEN`. 403 `FORBIDDEN`. 409 `L
 
 - Pages (all must stay in the top folder, because `getSafeNextPage` only accepts plain `.html` names): `index.html` (landing placeholder that sends logged-in students to levels), `levels.html`, `subjects.html`, `course.html`, `content.html` (the study page), `login.html`, `register.html`, `admin.html`, `admin-content.html`.
 - `<body data-layout="auth|app|site">`, and `data-sidebar="collapsed"` on course and admin pages.
-- Shared scripts in `js/shared`: `config.js` (`API_URL`, `SITE_NAME`), `auth.js` (token helpers, `buildRequestHeaders`, `fetchCurrentUser`), `theme.js` (in the head), `nav.js`, `header.js` (`setUpPage`, the app shell), `level-details.js`, `cards.js`, `api.js` (`fetchJson`, `fetchAdminJson`, `sendAdminJson` which returns `{ ok, status, data }`), `admin-access.js` (admin access, toasts with an optional link, item notices, "where the admin was", shared wording), `attention.js` (the needs attention list), `drawer.js` (the phone drawer), `progress.js` (`postProgress` and `createWatchTracker`, the study page's video tracking), `notes-format.js` (`formatNotes`, used by the study page and the editor preview; each formula records where it came from in `data-source-start` and `data-source-end`), `notes-editor.js` (`createNotesEditor(textarea, { isCompact, name })`: the toolbar, the maths builder dialog, smart paste and the preview. Compact mode returns `area`, and its toolbar shows only in the active box. The active box changes when a press ends, not on pointerdown, so buttons below a box get their click).
+- Shared scripts in `js/shared`: `config.js` (`API_URL`, `SITE_NAME`), `auth.js` (token helpers, `buildRequestHeaders`, `fetchCurrentUser`), `theme.js` (in the head), `nav.js`, `header.js` (`setUpPage`, the app shell), `level-details.js`, `cards.js`, `api.js` (`fetchJson`, `fetchAdminJson`, `sendAdminJson` which returns `{ ok, status, data }`), `admin-access.js` (admin access, toasts with an optional link, item notices, "where the admin was", shared wording), `attention.js` (the needs attention list), `drawer.js` (the phone drawer), `progress.js` (`postProgress` and `createWatchTracker`, the study page's video tracking), `notes-format.js` (`formatNotes`, used by the study page and the editor preview, and `formatInlineNotes`, one inline `span`, for quiz options inside labels; each formula records where it came from in `data-source-start` and `data-source-end`), `notes-editor.js` (`createNotesEditor(textarea, { isCompact, name })`: the toolbar, the maths builder dialog, smart paste and the preview. Compact mode returns `area`, and its toolbar shows only in the active box. The active box changes when a press ends, not on pointerdown, so buttons below a box get their click).
 - `js/vendor/playerjs.min.js`: our own copy of Bunny's Player.js. To update it, download the latest from Bunny, check it, and commit the new copy.
 - `js/vendor/katex/`: our own copy of KaTeX 0.19.1 (`katex.min.js`, `katex.min.css`, `fonts/`). The CSS must sit next to the `fonts` folder. Without the CSS, maths shows doubled (like "43" beside ¾).
 - Script order: `config`, `auth`, `nav`, `header`, the others, then the page's own script last. On the study page: `api`, then `vendor/playerjs.min.js`, then `progress`, then `vendor/katex/katex.min.js`, then `notes-format`, then `content`. On the admin content page: the shared scripts, then `vendor/katex/katex.min.js`, `notes-format`, `notes-editor`, then `admin-content`. Both pages load `js/vendor/katex/katex.min.css` before `styles.css`.
 - Page scripts in `js/pages`: one per page.
 - One stylesheet, `css/styles.css`, with design tokens for light and dark themes. Media queries stay at the end of their section.
-- Admin content page: a Hide panel button beside "Back to admin" (remembered in `localStorage`; "Show in structure" brings the panel back). `currentTree` holds the data, and `renderTree()` redraws `treeContainer` from it. The rule: ask the server, update `currentTree`, then `renderTree()`. Edit structure mode, the ⋯ menu, slide animations on move, a delete dialog, the breadcrumb with "Show in structure", the subject overview, and a resizable side panel (width saved in `localStorage`). The Quiz part (`createQuizManager`): question cards (`createQuestionView`), one add or edit form at a time (`createQuestionForm`), and the Import box (Check, then Add only the checked text).
+- Admin content page: a Hide panel button beside "Back to admin" (remembered in `localStorage`; "Show in structure" brings the panel back). `currentTree` holds the data, and `renderTree()` redraws `treeContainer` from it. The rule: ask the server, update `currentTree`, then `renderTree()`. Edit structure mode, the ⋯ menu, slide animations on move, a delete dialog, the breadcrumb with "Show in structure", the subject overview, and a resizable side panel (width saved in `localStorage`). The Quiz part (`createQuizManager`): question cards (`createQuestionView`), one add or edit form at a time (`createQuestionForm`), and the Import box (Check, then Add only the checked text). The short answer hint and the import help share `QUIZ_SHORT_ANSWER_HELP`.
 - Study page: the Bunny player in a 16:9 frame, a video picker when there are several, no autoplay. `lessonProgress` holds the student's progress and `refreshProgressUi()` draws every mark from it (badge, panel ticks, video list ticks, progress lines). The tracker starts with `queueMicrotask`, once the iframe is in the page, inside a try/catch. Notes use an invisible `.notes-end` line and an IntersectionObserver.
+- Study page quiz (`renderQuiz`, `createQuiz`): built once per visit and kept in `quizView`. One screen box (`.lesson-quiz-screen`) is redrawn per screen (start, question, score), with a `role="status"` notice line above it.
+  - The POSTs use `postProgress`. The summary uses `fetchQuizSummary`.
+  - Refusals go to `handleAnswerRefusal` (the question on screen) and then `handleQuizRefusal` (everything else).
+  - `askToConfirm` is the inline confirm for Start over and try mode's Leave. Focus goes to Keep going, and Escape cancels.
+  - `sendFromButton` disables a button while its request is out. Leave quiz is also disabled during Check and See your score.
+  - Check sits outside the form, tied to it with the `form` attribute, so Enter still checks.
+  - The finish is sent straight after the last answer. See your score sends it again if that failed.
+  - Classes are `lesson-quiz-*`, so they never clash with the editor's `.quiz-*`.
 - Course page: overall bar, topic and section percentages, and the Continue block (`createContinueBlock()`) in the panel and on the overview. The panel's click listener only handles `a[data-topic-id]` and `a[data-about]`.
 - Patterns: build elements with `createElement` and `textContent`, update one place from one function, `history.pushState` for in-page navigation, `details` and `summary` for outlines, a stale-answer counter or `isConnected` check for async work, messages that fade or clear when you click away, `aria-current`, `aria-pressed` and `aria-expanded` drive the styles, `role="status"` for announcements, browser storage wrapped in try/catch.
 
@@ -124,6 +132,12 @@ Codes: 401 `NO_TOKEN`, `TOKEN_EXPIRED`, `INVALID_TOKEN`. 403 `FORBIDDEN`. 409 `L
 - What's stored about a student's watching is only the seconds played, the last report time and the completion times. No play or pause log, no IP addresses, no device details.
 - Quizzes are a separate mastery score that isn't required for completion.
 - Quiz attempts: one open attempt per student per lesson (Start resumes it, so two tabs share it). The question order is shuffled and stored per attempt, and the option order comes from a hash of the attempt and option ids. Only right or wrong is stored. An attempt open over 7 days can't be answered, and the next Start finishes it if fully answered, otherwise deletes it. Questions deleted mid-attempt don't count. Edited choice questions get new option ids, so an old id is refused with the current question. Retakes are unlimited, and the best score is the highest share right.
+- Quiz on the study page:
+  - Options are radio buttons plus Check, so a student can change their mind before checking.
+  - Accepted answers are shown as plain text, exactly as a student would type them.
+  - Carry on after a refresh is a button, not automatic.
+  - Leave quiz asks first only in try mode, where nothing is saved.
+  - In try mode the score lives only in the page.
 - Short answer marking ignores capitals, extra spaces, spaces around + − × ÷ = /, and a $ in front of a number, and compares numbers as exact fractions (0.5 = .5 = 1/2 = 2/4, 1 1/2 = 1.5 = 3/2, 1,000 = 1000). Nothing else is guessed: `5cm` ≠ `5 cm`, `0.333` ≠ `1/3`.
 - No on/off switch for progress. Students see progress per section and topic, so focusing on one area still shows real progress. "My subjects" can come later.
 - Teachers: a paid trial lesson first, then a fee per accepted lesson paid monthly. A monthly bonus pool (20% of net revenue) is shared by qualified completions, with each paying student's share split among the teachers that student used. Profiles show a photo, a bio and one business contact link, never a personal phone number. A lawyer writes the contract.
@@ -136,7 +150,7 @@ Codes: 401 `NO_TOKEN`, `TOKEN_EXPIRED`, `INVALID_TOKEN`. 403 `FORBIDDEN`. 409 `L
 
 Done: notes app, API and database, login, themes, the app shell and phone layout, levels, subjects, course page, study page, phone drawer, roles, drafts, several videos, the admin API, the admin pages, tree editing (5f-6), the needs attention list (5f-7), the inline Bunny player (5g), verified progress with Continue and section progress (5h), and maths and formatting in notes (stage 6).
 
-Next: quizzes, step 7e (the study page's quiz section). Done so far: 7a tables, 7b admin API, 7c editor, 7d student API.
+Next: quizzes, step 7f (best quiz scores on the course page and the study page's panel). Done so far: 7a tables, 7b admin API, 7c editor, 7d student API, 7e the study page's quiz section.
 
 Before launch, in order: quizzes (with an editor and an import tool), teachers table and author on each lesson, subscriptions and a paid server (with Bunny token authentication), teacher pay report, landing page with the teachers' section, privacy and safety (terms, privacy policy, rate limiting, backups, password reset, lowercase emails), real content. Stretch: my subjects and exam countdown.
 

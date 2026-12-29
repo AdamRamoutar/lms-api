@@ -87,11 +87,28 @@ Notes for 7e, from 7d:
 - **Start over** (`{ "restart": true }`) needs a warning first ("Start over? Your answers so far won't count").
 - **How the page reacts to each code:** `QUIZ_QUESTION_CHANGED`: redraw the question from `question` and let the student answer again. `QUIZ_QUESTION_REMOVED`: skip to the next question. `QUIZ_ALREADY_ANSWERED`: show `result` as if just answered. `QUIZ_ATTEMPT_EXPIRED`, `QUIZ_ATTEMPT_FINISHED` and `QUIZ_ATTEMPT_NOT_FOUND`: back to the quiz start screen. A 401: the login link, as for the lesson.
 
+**Done (2026-12-29).** `content.js` gained a Quiz section (`renderQuiz`, kept for the visit in `quizView`, so leaving for the notes keeps your place):
+- The start screen shows the question count, the best score and the times taken, and resumes an open attempt (Carry on / Start over).
+- Questions come one at a time: radio buttons plus Check, or a box for short answers.
+- After each answer: right or wrong, the right answer, and the explanation.
+- The finish screen shows the score, the best, the questions to look at again, and Try again.
+- Try mode for logged-out visitors on free lessons keeps the score in the page and saves nothing.
+- Leave quiz is on every question screen. It goes straight back in saved mode and asks first in try mode.
+- Every 7d code is handled in `handleAnswerRefusal` (the question on screen) and `handleQuizRefusal` (everything else).
+- `notes-format.js` gained `formatInlineNotes` for options, because a label can only hold inline content.
+- The editor's short answer hint and the import help share `QUIZ_SHORT_ANSWER_HELP`.
+
+Notes for 7f, from 7e:
+- **The panel's Quiz link** gets the best score through `SECTIONS` (its `labelFor`, or a mark drawn by `refreshProgressUi`). The quiz's `isDone` stays `false`, because the quiz isn't part of completion.
+- **After a finish, the panel should update without a reload.** The finish answer already carries `best`, so the quiz can hand it to the panel.
+- **Decide the "older, smaller quiz" question below before showing best scores on the course page.**
+
 ### 7f. Course page
 The best quiz score on each lesson row ("Quiz 80%") and on the quiz tab in the study page's panel.
 
 ### Later: small follow-ups
 - **API: `quiz_attempt_count` on the section and topic impact routes** (`GET /admin/modules/:id/impact` and `GET /admin/topics/:id/impact`). Deleting a section or topic also deletes students' quiz attempts (CASCADE), but the delete dialog can only say how many questions go, because these routes don't count attempts yet. The lesson impact route already sends it. Once added, `describeLosses` in `admin-content.js` lists it for sections and topics too.
+- **A best score from an older, smaller version of a quiz can beat newer scores on the full quiz.** The best attempt is the highest share right across every finished attempt, so 100% when the quiz had 2 questions stays the best after it grows to 10, even if the student now gets 9 of 10. Possible fixes: count only attempts with as many questions as the quiz has now; or show the best "on the current quiz" beside the all-time best. Either way the student's past attempts stay as they are (edits never erase progress). It's an API change in `loadBestScore` and `BEST_ATTEMPT_ORDER`, plus the wording on the page.
 
 ## Routes
 
